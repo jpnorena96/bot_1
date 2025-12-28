@@ -1,0 +1,1469 @@
+python .\setup.py bdist_msi
+
+
+
+
+import sys
+import threading
+import logging
+import uuid
+from hashlib import sha256
+from datetime import datetime, timedelta, time as dt_time
+
+import mysql.connector
+from selenium import webdriver
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait, Select
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.common.exceptions import (
+    NoSuchElementException, TimeoutException, ElementNotInteractableException, 
+    ElementClickInterceptedException
+)
+from selenium.webdriver.edge.service import Service
+from selenium.webdriver.edge.options import Options as EdgeOptions
+from webdriver_manager.microsoft import EdgeChromiumDriverManager
+
+from PyQt5.QtWidgets import (
+    QApplication, QMainWindow, QVBoxLayout, QHBoxLayout, QPushButton, QTableWidget,
+    QTableWidgetItem, QWidget, QLabel, QLineEdit, QMessageBox, QCalendarWidget, QDialog, QTextEdit,
+    QStackedWidget, QComboBox, QCheckBox
+)
+from PyQt5.QtCore import Qt, QDate, pyqtSignal, QObject, pyqtSlot, QTimer
+from PyQt5.QtGui import QFont
+
+from apscheduler.schedulers.background import BackgroundScheduler
+from concurrent.futures import ThreadPoolExecutor
+
+import time
+import random
+import pytz
+
+# Configurar logger
+logging.basicConfig(
+    level=logging.DEBUG,
+    format="%(asctime)s - %(levelname)s - %(message)s",
+    handlers=[
+        logging.FileHandler("app.log"),
+        logging.StreamHandler()
+    ]
+)
+
+# Definir la zona horaria
+timezone = pytz.timezone('America/Mexico_City')
+
+# Evento global para detener los bots
+stop_event = threading.Event()
+
+# Función para agregar retrasos controlados
+def random_sleep(min_seconds=0.1, max_seconds=0.3):  # Reducido de 0.2-0.5 a 0.1-0.3
+    if stop_event.is_set():
+        raise Exception("Ejecución detenida por el cierre de la aplicación.")
+    time.sleep(random.uniform(min_seconds, max_seconds))
+
+# Función para convertir las horas a datetime.time
+def convertir_hora(hora):
+    """Convertir un valor a datetime.time, ya sea timedelta o string."""
+    if isinstance(hora, timedelta):
+        total_seconds = hora.total_seconds()
+        horas = total_seconds // 3600
+        minutos = (total_seconds % 3600) // 60
+        return dt_time(int(horas), int(minutos))
+    elif isinstance(hora, str):
+        try:
+            return datetime.strptime(hora, "%H:%M").time()
+        except ValueError as e:
+            logging.error(f"Error al convertir hora: {e}")
+            return None
+    else:
+        logging.error(f"Tipo de hora no manejado: {type(hora)}")
+        return None
+
+# Configuración de la base de datos
+DB_CONFIG = {
+    'host': 'database-1.c3ms4mcgg48s.us-east-1.rds.amazonaws.com',
+    'user': 'root',
+    'password': 'Maria123',
+    'database': 'visa_bot_db'  # Asegúrate de que el nombre del esquema sea correcto
+}
+
+def conectar_db():
+    """Conecta a la base de datos MySQL y devuelve la conexión."""
+    try:
+        conn = mysql.connector.connect(**DB_CONFIG, connect_timeout=10)
+        logging.info("Conectado Exitosamente a la base de datos.")
+        return conn
+    except mysql.connector.Error as e:
+        logging.error(f"Error conectando a la base de datos: {e}")
+        return None
+
+def obtener_device_id():
+    """Genera un identificador único basado en la dirección MAC del dispositivo."""
+    mac = uuid.getnode()
+    device_id = sha256(str(mac).encode()).hexdigest()
+    logging.info(f"Device ID generado: {device_id}")
+    return device_id
+
+def get_users_from_db(user_id, status_filter=None):
+    """Obtiene todos los usuarios para un usuario específico, opcionalmente filtrados por estado."""
+    try:
+        conn = mysql.connector.connect(**DB_CONFIG)
+        cursor = conn.cursor(dictionary=True)
+        if status_filter and status_filter != "Todos":
+            query = """
+                SELECT ua.id, ua.email, ua.password, ua.consulate, ua.min_consulate_date, ua.max_consulate_date, ua.status, ua.min_consulate_time, ua.max_consulate_time, u.is_authorized
+                FROM user_appointments ua
+                LEFT JOIN users u ON ua.user_id = u.id
+                WHERE ua.status = %s AND ua.user_id = %s
+            """
+            cursor.execute(query, (status_filter, user_id))
+        else:
+            query = """
+                SELECT ua.id, ua.email, ua.password, ua.consulate, ua.min_consulate_date, ua.max_consulate_date, ua.status, ua.min_consulate_time, ua.max_consulate_time, u.is_authorized
+                FROM user_appointments ua
+                LEFT JOIN users u ON ua.user_id = u.id
+                WHERE ua.user_id = %s
+            """
+            cursor.execute(query, (user_id,))
+        users = cursor.fetchall()
+        conn.close()
+        logging.info(f"Usuarios obtenidos para user_id {user_id}: {len(users)}")
+        return users
+    except mysql.connector.Error as err:
+        logging.error(f"Error conectando a la base de datos: {err}")
+        return []
+
+def update_user_status(user_id, status):
+    """Actualiza el estado de un usuario en la tabla user_appointments."""
+    try:
+        conn = mysql.connector.connect(**DB_CONFIG)
+        cursor = conn.cursor()
+        query = "UPDATE user_appointments SET status = %s WHERE id = %s"
+        cursor.execute(query, (status, user_id))
+        conn.commit()
+        logging.info(f"Estado del usuario {user_id} actualizado a '{status}'")
+        conn.close()
+    except mysql.connector.Error as err:
+        logging.error(f"Error actualizando el estado del usuario {user_id}: {err}")
+
+class VisaAppointmentBot:
+    def __init__(self, email, password, bot_mode="headless"):
+        if stop_event.is_set():
+            raise Exception("Ejecución detenida antes de iniciar el bot.")
+
+        self.email = email
+        self.password = password
+        self.bot_mode = bot_mode
+
+        # Configurar navegador para Edge
+        service = Service(EdgeChromiumDriverManager().install())
+        edge_options = EdgeOptions()
+        edge_options.use_chromium = True  # Asegurar que se use Chromium
+
+        # Evitar detección de automatización
+        edge_options.add_argument("--disable-blink-features=AutomationControlled")
+        edge_options.add_argument(
+            "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/108.0.0.0 Safari/537.36"
+        )
+
+        # Configuración específica según el modo del bot
+        if bot_mode == "headless":
+            #edge_options.add_argument("--headless=new")  # Usar el modo headless actualizado
+            edge_options.add_argument("--disable-gpu")  # Optimización en headless
+
+        # Configuración general
+        edge_options.add_argument("--disable-dev-shm-usage")
+        edge_options.add_argument("--no-sandbox")
+        edge_options.add_argument("window-size=1920x1080")  # Simula un navegador estándar
+
+        # Evitar recursos no esenciales
+        edge_options.add_argument("--blink-settings=imagesEnabled=false")
+        edge_options.add_argument("--disk-cache-size=10485760")  # 10MB de caché
+        edge_options.add_argument("--disable-extensions")
+        edge_options.add_experimental_option(
+            "prefs",
+            {
+                "profile.managed_default_content_settings.images": 2,
+                "profile.managed_default_content_settings.stylesheets": 2,
+                "profile.managed_default_content_settings.fonts": 2,
+            },
+        )
+
+        try:
+            self.driver = webdriver.Edge(service=service, options=edge_options)  # Usar Edge WebDriver
+            logging.info(f"Navegador Edge inicializado en modo: {self.bot_mode}.")
+        except Exception as e:
+            logging.error(f"Error al inicializar el navegador: {e}")
+            raise
+
+        # Eliminar la propiedad 'webdriver' para evitar la detección de bots
+        self.driver.execute_cdp_cmd(
+            "Page.addScriptToEvaluateOnNewDocument",
+            {
+                "source": """
+                Object.defineProperty(navigator, 'webdriver', {
+                    get: () => undefined
+                });
+                """
+            },
+        )
+
+    def iniciar_sesion(self):
+        if stop_event.is_set():
+            raise Exception("Ejecución detenida antes de iniciar sesión.")
+
+        try:
+            self.driver.get('https://ais.usvisa-info.com/es-pe/niv/users/sign_in')
+
+            # Ingresar el correo
+            email_field = WebDriverWait(self.driver, 5).until(  # Reducido de 10 a 5 segundos
+                EC.presence_of_element_located((By.ID, 'user_email'))
+            )
+            email_field.send_keys(self.email)
+            random_sleep()  # 0.1 - 0.3 segundos
+
+            # Ingresar la contraseña
+            password_field = self.driver.find_element(By.ID, 'user_password')
+            password_field.send_keys(self.password)
+            random_sleep()  # 0.1 - 0.3 segundos
+
+            # Aceptar los términos y condiciones
+            tc_checkbox = self.driver.find_element(By.ID, 'policy_confirmed')
+            self.driver.execute_script("arguments[0].click();", tc_checkbox)
+            random_sleep()  # 0.1 - 0.3 segundos
+
+            # Hacer clic en "Iniciar sesión"
+            login_button = self.driver.find_element(By.NAME, 'commit')
+            self.driver.execute_script("arguments[0].click();", login_button)  # Uso de JS para acelerar
+            logging.info(f"Sesión iniciada para el usuario: {self.email}")
+        except Exception as e:
+            logging.error(f"Error al iniciar sesión: {e}")
+            raise
+
+    def continuar_informacion_general(self):
+        if stop_event.is_set():
+            raise Exception("Ejecución detenida antes de continuar información general.")
+
+        try:
+            continue_button = WebDriverWait(self.driver, 5, poll_frequency=0.2).until(  # Reducido timeout y poll_frequency
+                EC.element_to_be_clickable((By.XPATH, "//a[contains(@class, 'button primary small') and contains(text(), 'Continuar')]"))
+            )
+            self.driver.execute_script("arguments[0].click();", continue_button)  # Uso de JS para acelerar
+            random_sleep(0.1, 0.3)  # Reducido a 0.1 - 0.3 segundos
+            logging.info("Se continuó correctamente en el proceso de información general.")
+        except (NoSuchElementException, TimeoutException) as e:
+            logging.error(f"Error al continuar en la información general: {e}")
+
+    def seleccionar_opcion_programar_o_reprogramar(self):
+        if stop_event.is_set():
+            raise Exception("Ejecución detenida antes de seleccionar opción programar o reprogramar.")
+
+        random_sleep(0.1, 0.3)  # Reducido a 0.1 - 0.3 segundos
+        try:
+            programar_cita_accordion = WebDriverWait(self.driver, 5, poll_frequency=0.2).until(  # Reducido timeout y poll_frequency
+                EC.element_to_be_clickable((By.XPATH, "//a[@class='accordion-title' and contains(., 'Programe la cita')]"))
+            )
+            self.driver.execute_script("arguments[0].scrollIntoView(true);", programar_cita_accordion)
+            self.driver.execute_script("arguments[0].click();", programar_cita_accordion)  # Uso de JS para acelerar
+            random_sleep(0.1, 0.3)  # Reducido a 0.1 - 0.3 segundos
+
+            programar_cita_boton = WebDriverWait(self.driver, 5, poll_frequency=0.2).until(  # Reducido timeout y poll_frequency
+                EC.element_to_be_clickable((By.XPATH, "//a[@class='button small primary small-only-expanded' and contains(text(), 'Programe la cita')]"))
+            )
+            self.driver.execute_script("arguments[0].scrollIntoView(true);", programar_cita_boton)
+            self.driver.execute_script("arguments[0].click();", programar_cita_boton)  # Uso de JS para acelerar
+            random_sleep(0.1, 0.3)  # Reducido a 0.1 - 0.3 segundos
+
+        except (NoSuchElementException, TimeoutException) as e:
+            logging.error("No se encontró la opción 'Programe la cita'. Intentando con 'Reprogramar cita'...")
+            self.expandir_reprogramar_cita()
+
+            try:
+                self.click_boton_reprogramar()
+            except NoSuchElementException:
+                logging.error("No se encontró la opción 'Reprogramar cita'.")
+
+        # Verificar si aparece el diálogo de intentos y aceptar
+        self.verificar_dialogo_intentos()
+
+        # Agregar aquí la verificación para el botón de "Continuar" de citas familiares
+        self.verificar_y_continuar_citas_familiares()
+
+    def verificar_dialogo_intentos(self):
+        """Verifica si aparece el diálogo de intentos y selecciona el checkbox y el botón Continuar."""
+        if stop_event.is_set():
+            raise Exception("Ejecución detenida antes de verificar diálogo de intentos.")
+
+        try:
+            # Seleccionar el checkbox si está presente
+            checkbox = WebDriverWait(self.driver, 3).until(  # Reducido timeout
+                EC.presence_of_element_located((By.ID, 'confirmed_limit_message'))
+            )
+            self.driver.execute_script("arguments[0].click();", checkbox)  # Uso de JS para acelerar
+            logging.info("Checkbox de confirmación de límite de intentos seleccionado correctamente.")
+            random_sleep(0.1, 0.3)
+
+            # Hacer clic en el botón Continuar
+            continue_button = WebDriverWait(self.driver, 3).until(  # Reducido timeout
+                EC.element_to_be_clickable((By.XPATH, "//input[@name='commit' and @value='Continue']"))
+            )
+            self.driver.execute_script("arguments[0].click();", continue_button)  # Uso de JS para acelerar
+            logging.info("Botón Continuar clickeado correctamente.")
+            random_sleep(0.1, 0.3)
+        except (TimeoutException, NoSuchElementException):
+            logging.info("No apareció el diálogo de límite de intentos. Continuando con el flujo normal.")
+
+    def verificar_y_continuar_citas_familiares(self):
+        """Verifica si aparece el botón 'Continuar' para citas familiares y lo selecciona si está presente."""
+        if stop_event.is_set():
+            raise Exception("Ejecución detenida antes de verificar citas familiares.")
+
+        random_sleep(0.1, 0.3)
+        try:
+            continuar_button = WebDriverWait(self.driver, 3).until(  # Reducido timeout
+                EC.presence_of_element_located((By.XPATH, "//input[@name='commit' and @value='Continuar']"))
+            )
+            if continuar_button:
+                self.driver.execute_script("arguments[0].click();", continuar_button)  # Uso de JS para acelerar
+                logging.info("Botón 'Continuar' de citas familiares detectado y clickeado.")
+                random_sleep(0.1, 0.3)
+        except (TimeoutException, NoSuchElementException):
+            logging.info("No se encontró el botón 'Continuar' para citas familiares. Continuando con el flujo normal.")
+
+    def expandir_reprogramar_cita(self):
+        if stop_event.is_set():
+            raise Exception("Ejecución detenida antes de expandir reprogramar cita.")
+
+        random_sleep(0.1, 0.3)
+        try:
+            reprogramar_accordion = WebDriverWait(self.driver, 5, poll_frequency=0.2).until(  # Reducido timeout y poll_frequency
+                EC.presence_of_element_located((By.XPATH, "//a[@class='accordion-title' and contains(., 'Reprogramar cita')]"))
+            )
+            self.driver.execute_script("arguments[0].click();", reprogramar_accordion)  # Uso de JS para acelerar
+        except TimeoutException:
+            logging.error("No se pudo encontrar el acordeón de 'Reprogramar cita'.")
+
+    def click_boton_reprogramar(self):
+        if stop_event.is_set():
+            raise Exception("Ejecución detenida antes de hacer clic en reprogramar cita.")
+
+        try:
+            random_sleep(0.1, 0.3)
+            reprogramar_button = WebDriverWait(self.driver, 5, poll_frequency=0.2).until(  # Reducido timeout y poll_frequency
+                EC.presence_of_element_located((By.XPATH, "//a[contains(@href, 'appointment') and contains(text(), 'Reprogramar cita')]"))
+            )
+            self.driver.execute_script("arguments[0].scrollIntoView(true);", reprogramar_button)
+            self.driver.execute_script("arguments[0].click();", reprogramar_button)  # Uso de JS para acelerar
+            random_sleep(0.1, 0.3)
+        except TimeoutException:
+            logging.error("No se encontró el botón 'Reprogramar cita'.")
+        except ElementClickInterceptedException:
+            self.driver.execute_script("arguments[0].click();", reprogramar_button)
+            logging.info("Botón de 'Reprogramar cita' clickeado correctamente mediante JavaScript.")
+
+    def seleccionar_consulado(self, consulado):
+        """Selecciona el consulado especificado en el dropdown."""
+        if stop_event.is_set():
+            raise Exception("Ejecución detenida antes de seleccionar consulado.")
+
+        try:
+            random_sleep(0.1, 0.3)
+
+            # Encuentra el dropdown del consulado
+            consulate_dropdown = WebDriverWait(self.driver, 5).until(  # Reducido timeout
+                EC.presence_of_element_located((By.ID, 'appointments_consulate_appointment_facility_id'))
+            )
+            select = Select(consulate_dropdown)
+
+            # Verifica si el consulado está disponible en las opciones
+            opciones = [option.text for option in select.options]
+            if consulado not in opciones:
+                logging.error(f"Consulado '{consulado}' no está disponible. Opciones disponibles: {opciones}")
+                return False
+
+            # Selecciona el consulado
+            select.select_by_visible_text(consulado)
+            logging.info(f"Consulado seleccionado correctamente: {consulado}")
+            random_sleep(0.1, 0.3)
+            return True
+
+        except TimeoutException:
+            logging.error("No se encontró el dropdown del consulado dentro del tiempo esperado.")
+            return False
+
+        except Exception as e:
+            logging.error(f"Error al seleccionar el consulado: {e}")
+            return False
+
+    def seleccionar_fecha(self, calendario_id, min_fecha, max_fecha):
+        if stop_event.is_set():
+            raise Exception("Ejecución detenida antes de seleccionar fecha.")
+
+        try:
+            date_field = WebDriverWait(self.driver, 5).until(  # Reducido timeout
+                EC.element_to_be_clickable((By.ID, calendario_id))
+            )
+            self.driver.execute_script("arguments[0].scrollIntoView(true);", date_field)
+            self.driver.execute_script("arguments[0].click();", date_field)  # Uso de JS para acelerar
+            random_sleep(0.1, 0.3)
+
+            while True:
+                if stop_event.is_set():
+                    raise Exception("Ejecución detenida durante la selección de fecha.")
+
+                # Obtener el título del calendario (mes y año actuales)
+                try:
+                    calendar_title_element = WebDriverWait(self.driver, 3).until(
+                        EC.presence_of_element_located((By.CLASS_NAME, 'ui-datepicker-title'))
+                    )
+                    calendar_title = calendar_title_element.text
+                    current_month_year = datetime.strptime(calendar_title, '%B %Y')  # Convertir título a fecha
+                except NoSuchElementException:
+                    logging.error("No se pudo obtener el título del calendario.")
+                    return
+                except ValueError as ve:
+                    logging.error(f"Error al parsear el título del calendario: {ve}")
+                    return
+
+                # Verificar si el mes y año actuales están dentro del rango permitido
+                if current_month_year.date() > max_fecha.replace(day=1):
+                    logging.info("Se excedió el rango de fechas permitido. Deteniendo búsqueda.")
+                    return  # Salir del bucle si el mes/año actual está fuera del rango
+
+                # Buscar fechas disponibles dentro del rango
+                available_dates = self.driver.find_elements(By.XPATH, "//a[contains(@class, 'ui-state-default') and not(contains(@class, 'ui-state-disabled'))]")
+                fechas_validas = []
+                for date in available_dates:
+                    try:
+                        dia = int(date.text)
+                        fecha_seleccionada = datetime(current_month_year.year, current_month_year.month, dia).date()
+                        if min_fecha <= fecha_seleccionada <= max_fecha:
+                            fechas_validas.append((fecha_seleccionada, date))
+                    except ValueError:
+                        logging.warning(f"Fecha inválida encontrada: {date.text} {calendar_title}")
+                        continue
+
+                if fechas_validas:
+                    # Seleccionar la fecha más cercana
+                    fecha_optima, fecha_elemento = min(fechas_validas, key=lambda x: x[0])
+                    self.driver.execute_script("arguments[0].click();", fecha_elemento)  # Uso de JS para acelerar
+                    logging.info(f"Fecha seleccionada correctamente: {fecha_optima}")
+                    return
+
+                # Si no se encuentra una fecha, avanzar al siguiente mes
+                try:
+                    next_button = self.driver.find_element(By.CLASS_NAME, "ui-datepicker-next")
+                    # Verificar si el siguiente mes excede el rango
+                    siguiente_mes = current_month_year + timedelta(days=31)
+                    if siguiente_mes.date() > max_fecha.replace(day=1):
+                        logging.info("El siguiente mes está fuera del rango permitido. Deteniendo búsqueda.")
+                        return
+                    self.driver.execute_script("arguments[0].click();", next_button)  # Uso de JS para acelerar
+                    random_sleep(0.1, 0.3)
+                except NoSuchElementException:
+                    logging.error("No se encontró el botón para avanzar al siguiente mes.")
+                    return
+
+        except NoSuchElementException as e:
+            logging.error(f"No se pudo encontrar el campo de fecha: {e}")
+            return
+
+    def seleccionar_hora(self, time_dropdown_id, min_hora, max_hora):
+        if stop_event.is_set():
+            raise Exception("Ejecución detenida antes de seleccionar hora.")
+
+        try:
+            random_sleep(0.5, 1)
+            
+            # Asegurarse de que el dropdown está presente y accesible
+            time_dropdown_element = WebDriverWait(self.driver, 10).until(
+                EC.presence_of_element_located((By.ID, time_dropdown_id))
+            )
+            
+            # Obtener el dropdown como un objeto Select
+            time_dropdown = Select(time_dropdown_element)
+            
+            # Iterar sobre las opciones del dropdown
+            opciones_disponibles = time_dropdown.options
+            for option in opciones_disponibles:
+                valor_hora = option.get_attribute('value')
+                if valor_hora:  # Ignorar opciones vacías
+                    hora = datetime.strptime(valor_hora, "%H:%M").time()
+                    if min_hora <= hora <= max_hora:
+                        # Seleccionar la opción válida
+                        time_dropdown.select_by_value(valor_hora)
+                        logging.info(f"Hora seleccionada correctamente: {hora}")
+                        return
+            
+            logging.warning("No se encontraron horas dentro del rango especificado.")
+        except TimeoutException:
+            logging.error("No se encontró el dropdown de tiempo dentro del tiempo de espera.")
+        except Exception as e:
+            logging.error(f"Error al seleccionar la hora: {e}")
+
+
+    def seleccionar_cita(self, consulado, min_fecha, max_fecha, min_hora, max_hora):
+        if stop_event.is_set():
+            raise Exception("Ejecución detenida antes de seleccionar cita.")
+
+        self.seleccionar_consulado(consulado)
+        self.seleccionar_fecha('appointments_consulate_appointment_date', min_fecha, max_fecha)
+        self.seleccionar_hora('appointments_consulate_appointment_time', min_hora, max_hora)
+
+        # Hacer clic en el botón de programar/reprogramar una vez seleccionada la hora
+        random_sleep(0.1, 0.3)
+        try:
+            reprogramar_button = self.driver.find_element(By.ID, 'appointments_submit')
+            self.driver.execute_script("arguments[0].scrollIntoView(true);", reprogramar_button)
+            self.driver.execute_script("arguments[0].click();", reprogramar_button)  # Uso de JS para acelerar
+            logging.info("Botón de programar/reprogramar cita clickeado correctamente.")
+        except NoSuchElementException:
+            logging.error("No se encontró el botón para programar/reprogramar la cita.")
+        except ElementClickInterceptedException:
+            self.driver.execute_script("arguments[0].click();", reprogramar_button)
+            logging.info("Botón de programar/reprogramar cita clickeado correctamente mediante JavaScript.")
+
+        # Confirmar la cita si aparece un modal de confirmación
+        try:
+            confirmar_button = WebDriverWait(self.driver, 3, poll_frequency=0.2).until(  # Reducido timeout
+                EC.element_to_be_clickable((By.XPATH, "//a[@class='button alert' and text()='Confirmar']"))
+            )
+            self.driver.execute_script("arguments[0].click();", confirmar_button)  # Uso de JS para acelerar
+            logging.info("Botón de confirmación clickeado correctamente.")
+            random_sleep(0.1, 0.3)
+
+            # Indicar que la cita fue confirmada para actualizar el estado posteriormente
+            self.cita_confirmada = True
+        except (TimeoutException, NoSuchElementException):
+            logging.info("No apareció el modal de confirmación. Continuando con el flujo normal.")
+            self.cita_confirmada = False
+
+    def confirmar_cita(self):
+        if stop_event.is_set():
+            raise Exception("Ejecución detenida antes de confirmar cita.")
+
+        random_sleep(0.1, 0.3)
+        try:
+            submit_button = self.driver.find_element(By.ID, 'appointments_submit')
+            self.driver.execute_script("arguments[0].click();", submit_button)  # Uso de JS para acelerar
+            logging.info("Botón de confirmación de cita clickeado.")
+        except NoSuchElementException:
+            logging.error("No se encontró el botón para confirmar la cita.")
+
+    def verificar_confirmacion(self):
+        if stop_event.is_set():
+            raise Exception("Ejecución detenida antes de verificar confirmación.")
+
+        random_sleep(0.1, 0.3)
+        try:
+            # Verificar algún elemento que confirme la cita
+            confirmation_message = WebDriverWait(self.driver, 5, poll_frequency=0.2).until(  # Reducido timeout
+                EC.presence_of_element_located((By.XPATH, "//div[contains(@class, 'confirmation')]"))
+            )
+            if confirmation_message:
+                logging.info("Cita programada exitosamente.")
+                return True
+        except (TimeoutException, NoSuchElementException):
+            logging.error("No se pudo verificar la confirmación de la cita.")
+            return False
+
+    def cerrar(self):
+        logging.info(f"Cerrando navegador para el usuario: {self.email}")
+        random_sleep(0.1, 0.3)
+        self.driver.quit()
+
+# Definir LogHandler una sola vez
+class LogHandler(QObject, logging.Handler):
+    log_message = pyqtSignal(str)
+    log_warning = pyqtSignal(str)
+    log_error = pyqtSignal(str)
+
+    def __init__(self):
+        super().__init__()
+        logging.Handler.__init__(self)
+        self.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s - %(message)s"))
+        self.log_queue = []
+        self.timer = QTimer()
+        self.timer.timeout.connect(self.process_log_queue)
+        self.timer.start(100)  # Procesar la cola cada 100 ms
+
+    def emit(self, record):
+        log_entry = self.format(record)
+        self.log_queue.append((record.levelno, log_entry))
+
+    def process_log_queue(self):
+        while self.log_queue:
+            level, message = self.log_queue.pop(0)
+            if level >= logging.ERROR:
+                self.log_error.emit(message)
+            elif level >= logging.WARNING:
+                self.log_warning.emit(message)
+            else:
+                self.log_message.emit(message)
+
+# Función para ejecutar el flujo de agendamiento de citas para cada usuario
+def ejecutar_flujo_usuario(user, bot_mode="headless"):
+    """
+    Ejecuta el flujo completo para un usuario.
+    :param user: Datos del usuario.
+    :param bot_mode: Modo de ejecución del bot ("headless" o "with_browser").
+    """
+    if stop_event.is_set():
+        logging.info(f"Ejecución detenida. No se ejecutará el bot para el usuario {user['email']}.")
+        return
+
+    bot = None  # Inicializar el bot fuera del bloque try para usarlo en finally
+    try:
+        logging.info(f"Procesando al usuario: {user['email']} en modo {bot_mode}.")
+
+        # Verificar que el usuario tenga una contraseña válida
+        if 'password' not in user or not user['password']:
+            logging.error(f"El usuario {user['email']} no tiene una contraseña válida.")
+            return
+
+        # Verificar que existan los campos de tiempo y consulado
+        required_fields = ['consulate', 'min_consulate_time', 'max_consulate_time', 'min_consulate_date', 'max_consulate_date']
+        missing_fields = [field for field in required_fields if field not in user or not user[field]]
+        if missing_fields:
+            logging.error(f"El usuario {user['email']} no tiene los campos necesarios: {', '.join(missing_fields)}.")
+            return
+
+        # Crear una instancia del bot e iniciar sesión
+        bot = VisaAppointmentBot(user['email'], user['password'], bot_mode)
+        bot.iniciar_sesion()
+
+        # Continuar el flujo del usuario
+        bot.continuar_informacion_general()
+        bot.seleccionar_opcion_programar_o_reprogramar()
+
+        # Convertir las horas a objetos de tiempo
+        min_hora = convertir_hora(user['min_consulate_time'])
+        max_hora = convertir_hora(user['max_consulate_time'])
+
+        # Obtener las fechas directamente si ya son objetos date
+        min_fecha = user['min_consulate_date']
+        max_fecha = user['max_consulate_date']
+
+        # Verificar que las horas sean válidas
+        if not min_hora or not max_hora:
+            logging.error(f"Horas inválidas para el usuario: {user['email']}.")
+            # Mantener el estado en 'pending' para reintentar
+            return
+
+        # Seleccionar la cita consular
+        bot.seleccionar_cita(
+            user['consulate'], 
+            min_fecha, 
+            max_fecha, 
+            min_hora, 
+            max_hora
+        )
+
+        # Confirmar la cita
+        cita_exitosamente_confirmada = bot.verificar_confirmacion()
+
+        if cita_exitosamente_confirmada:
+            # Actualizar el estado del usuario a "agendado" después de confirmar
+            update_user_status(user['id'], 'agendado')
+            logging.info(f"Cita programada y estado actualizado para el usuario: {user['email']}.")
+        else:
+            logging.info(f"No se pudo confirmar la cita para el usuario: {user['email']}. Manteniendo estado en 'pending'.")
+            # No actualizar el estado, mantenerlo en 'pending' para reintentar
+
+    except Exception as e:
+        logging.error(f"Error procesando al usuario {user['email']}: {e}")
+        # No actualizar el estado a 'error', mantener en 'pending'
+    finally:
+        if bot:
+            bot.cerrar()
+
+class LoginWindow(QMainWindow):
+    """Ventana principal para el inicio de sesión."""
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Inicio de Sesión")
+        self.setGeometry(300, 100, 400, 300)
+        self.setStyleSheet("""
+            QMainWindow {
+                background-color: #F5F5F5;
+            }
+            QLabel {
+                font-size: 14px;
+            }
+            QLineEdit {
+                font-size: 14px;
+                padding: 5px;
+                border: 1px solid #DDDDDD;
+                border-radius: 5px;
+            }
+            QPushButton {
+                font-size: 14px;
+                padding: 8px;
+                background-color: #4CAF50;
+                color: white;
+                border: none;
+                border-radius: 5px;
+            }
+            QPushButton:hover {
+                background-color: #45A049;
+            }
+        """)
+
+        layout = QVBoxLayout()
+        self.email_label = QLabel("Correo Electrónico:")
+        self.email_input = QLineEdit()
+
+        self.password_label = QLabel("Contraseña:")
+        self.password_input = QLineEdit()
+        self.password_input.setEchoMode(QLineEdit.Password)
+
+        self.login_button = QPushButton("Iniciar Sesión")
+        self.login_button.clicked.connect(self.verificar_credenciales)
+
+        layout.addWidget(self.email_label)
+        layout.addWidget(self.email_input)
+        layout.addWidget(self.password_label)
+        layout.addWidget(self.password_input)
+        layout.addWidget(self.login_button)
+
+        container = QWidget()
+        container.setLayout(layout)
+        self.setCentralWidget(container)
+
+    def verificar_credenciales(self):
+        """Verifica las credenciales ingresadas por el usuario."""
+        email = self.email_input.text().strip()
+        password = self.password_input.text().strip()
+        device_id = obtener_device_id()
+
+        conn = conectar_db()
+        if not conn:
+            QMessageBox.critical(self, "Error", "No se pudo conectar a la base de datos.")
+            return
+
+        try:
+            cursor = conn.cursor(dictionary=True)
+            query = "SELECT id, is_authorized FROM users WHERE email = %s AND password = %s"
+            cursor.execute(query, (email, password))
+            user = cursor.fetchone()
+            conn.close()
+
+            if user:
+                if user.get("is_authorized"):
+                    QMessageBox.information(self, "Éxito", "Inicio de sesión exitoso.")
+                    self.main_app = MainApp(user["id"], email)
+                    self.main_app.show()
+                    self.close()
+                else:
+                    QMessageBox.critical(self, "No Autorizado", "Tu cuenta no está autorizada para acceder a la aplicación.")
+            else:
+                QMessageBox.critical(self, "Error", "Credenciales incorrectas.")
+        except mysql.connector.Error as e:
+            logging.error(f"Error durante la verificación de credenciales: {e}")
+            QMessageBox.critical(self, "Error", "Hubo un problema al verificar las credenciales.")
+
+class BotSignalHandler(QObject):
+    bot_completed = pyqtSignal(str)  # Señal para notificar que el bot terminó
+    bot_error = pyqtSignal(str)      # Señal para notificar un error
+    bot_warning = pyqtSignal(str)    # Señal para notificar una advertencia
+
+class MainApp(QMainWindow):
+    """Ventana principal para gestionar usuarios y ejecutar el bot."""
+    def __init__(self, user_id, email):
+        super().__init__()
+        self.setWindowTitle("Gestión de Usuarios")
+        self.setGeometry(100, 100, 1000, 700)
+        self.user_id = user_id
+        self.email = email
+        self.bot_mode = "headless"  # Modo por defecto: headless
+
+        # Inicializar manejador de señales
+        self.signal_handler = BotSignalHandler()
+        self.signal_handler.bot_completed.connect(self.on_bot_completed)
+        self.signal_handler.bot_error.connect(self.on_bot_error)
+        self.signal_handler.bot_warning.connect(self.on_bot_warning)
+
+        # Inicializar programador
+        self.scheduler = BackgroundScheduler()
+        self.scheduler.start()
+        self.bot_running = False  # Estado del bot automático
+
+        # Inicializar ThreadPoolExecutor como atributo de instancia
+        self.executor = ThreadPoolExecutor(max_workers=2)  # Valor por defecto
+
+        self.setStyleSheet("""
+            QMainWindow {
+                background-color: #FFFFFF;
+            }
+            QPushButton {
+                background-color: #3F51B5;
+                color: white;
+                border: none;
+                padding: 10px;
+                font-size: 14px;
+                border-radius: 5px;
+            }
+            QPushButton:hover {
+                background-color: #303F9F;
+            }
+            QPushButton:checked {
+                background-color: #00C853;
+            }
+            QLabel {
+                font-size: 16px;
+                font-weight: bold;
+            }
+        """)
+
+        # Layout principal
+        sidebar = QVBoxLayout()
+
+        # Botones principales
+        self.users_button = QPushButton("Usuarios")
+        self.users_button.clicked.connect(self.mostrar_usuarios)
+
+        self.run_bot_all_button = QPushButton("Ejecutar Bot para Todos")
+        self.run_bot_all_button.clicked.connect(self.run_bot_all)
+
+        self.toggle_bot_button = QPushButton("Habilitar Ciclo Automático")
+        self.toggle_bot_button.clicked.connect(self.toggle_bot)
+
+        self.logout_button = QPushButton("Cerrar Sesión")
+        self.logout_button.clicked.connect(self.cerrar_sesion)
+
+        # Botones toggle para seleccionar el modo del bot
+        self.bot_mode_headless = QPushButton("Oculto (sin navegador)")
+        self.bot_mode_headless.setCheckable(True)
+
+        # Configurar eventos para los botones
+        self.bot_mode_headless.clicked.connect(lambda: self.set_bot_mode("headless"))
+
+        # Configuración inicial
+        self.bot_mode_headless.setChecked(True)
+
+        # Añadir selección de número de navegadores paralelos
+        self.browser_count_label = QLabel("Número de Navegadores Paralelos:")
+        self.browser_count_combo = QComboBox()
+        self.browser_count_combo.addItems(["1", "2"])
+        self.browser_count_combo.setCurrentText("2")  # Valor por defecto
+
+        sidebar.addWidget(self.users_button)
+        sidebar.addWidget(self.run_bot_all_button)
+        sidebar.addWidget(self.toggle_bot_button)
+
+        mode_buttons_layout = QHBoxLayout()
+        mode_buttons_layout.addWidget(self.bot_mode_headless)
+
+        sidebar.addLayout(mode_buttons_layout)
+
+        # Añadir selección de número de navegadores paralelos al sidebar
+        sidebar.addWidget(self.browser_count_label)
+        sidebar.addWidget(self.browser_count_combo)
+
+        sidebar.addWidget(self.logout_button)
+        sidebar.addStretch()
+
+        # Contenedor dinámico
+        self.dynamic_content = QStackedWidget()
+
+        # Widget de logs
+        self.log_output = QTextEdit()
+        self.log_output.setReadOnly(True)
+        self.log_output.setStyleSheet("background-color: #000; color: #0f0;")
+
+        # Configuración de la ventana principal
+        container = QWidget()
+        container_layout = QHBoxLayout()
+        sidebar_widget = QWidget()
+        sidebar_widget.setLayout(sidebar)
+        container_layout.addWidget(sidebar_widget, 1)
+        container_layout.addWidget(self.dynamic_content, 3)
+        container_layout.addWidget(self.log_output, 2)
+        container.setLayout(container_layout)
+        self.setCentralWidget(container)
+
+        # Configurar logger para la UI
+        self.log_handler = LogHandler()
+        self.log_handler.log_message.connect(self.append_log)
+        self.log_handler.log_warning.connect(self.show_warning)
+        self.log_handler.log_error.connect(self.show_error)
+        logging.getLogger().addHandler(self.log_handler)
+        logging.getLogger().setLevel(logging.INFO)
+
+        # Mostrar sección inicial
+        self.mostrar_usuarios()
+
+    def set_bot_mode(self, mode):
+        """Cambia el modo del bot y actualiza el estado visual de los botones."""
+        self.bot_mode = mode
+        if mode == "headless":
+            self.bot_mode_headless.setChecked(True)
+        else:
+            self.bot_mode_headless.setChecked(False)
+        logging.info(f"Modo del bot cambiado a: {self.bot_mode}")
+
+    def mostrar_usuarios(self):
+        """Muestra la sección de gestión de usuarios."""
+        # Elimina widgets previos para evitar duplicados
+        if self.dynamic_content.count() > 0:
+            widget = self.dynamic_content.currentWidget()
+            self.dynamic_content.removeWidget(widget)
+            widget.deleteLater()
+
+        user_management = UserManagementApp(self.user_id)
+        self.dynamic_content.addWidget(user_management)
+        self.dynamic_content.setCurrentWidget(user_management)
+
+    def cerrar_sesion(self):
+        """Cierra la sesión y regresa a la pantalla de login."""
+        confirm = QMessageBox.question(
+            self, "Confirmar Cierre",
+            "¿Deseas cerrar sesión?", QMessageBox.Yes | QMessageBox.No
+        )
+        if confirm == QMessageBox.Yes:
+            self.stop_bot_cycle()
+            self.scheduler.shutdown(wait=False)
+            self.executor.shutdown(wait=True)  # Espera a que las tareas actuales terminen
+            self.close()
+            login = LoginWindow()
+            login.show()
+
+    def run_bot_all(self):
+        """Ejecuta el bot para todos los usuarios asociados."""
+        if stop_event.is_set():
+            logging.info("Ejecución detenida. No se puede ejecutar el bot.")
+            return
+
+        users = self.get_users_from_db()
+        if not users:
+            QMessageBox.warning(self, "Advertencia", "No hay usuarios pendientes para procesar.")
+            return
+
+        # Obtener el número de navegadores seleccionados
+        browser_count = int(self.browser_count_combo.currentText())
+
+        # Actualizar el número de workers si es diferente
+        if self.executor:
+            self.executor.shutdown(wait=False)
+        self.executor = ThreadPoolExecutor(max_workers=browser_count)
+
+        self.run_bot_all_button.setEnabled(False)
+
+        # Enviar tareas al ThreadPoolExecutor
+        for user in users:
+            self.executor.submit(ejecutar_flujo_usuario, user, self.bot_mode)
+
+        # Registrar la ejecución en el log en lugar de mostrar un QMessageBox
+        logging.info(f"El bot ha sido ejecutado para todos los usuarios con {browser_count} navegador(es) paralelo(s).")
+
+        self.run_bot_all_button.setEnabled(True)
+
+    def toggle_bot(self):
+        """Habilita o deshabilita el ciclo automático."""
+        if self.bot_running:
+            self.stop_bot_cycle()
+            self.toggle_bot_button.setText("Habilitar Ciclo Automático")
+            self.run_bot_all_button.setEnabled(True)
+        else:
+            self.start_bot_cycle()
+            self.toggle_bot_button.setText("Deshabilitar Ciclo Automático")
+            self.run_bot_all_button.setEnabled(False)
+
+    def start_bot_cycle(self):
+        """Inicia el ciclo automático del bot."""
+        if self.bot_running:
+            logging.warning("El ciclo automático ya está en ejecución.")
+            return
+
+        # Obtener el número de navegadores seleccionados
+        browser_count = int(self.browser_count_combo.currentText())
+
+        # Actualizar el número de workers si es diferente
+        if self.executor:
+            self.executor.shutdown(wait=False)
+        self.executor = ThreadPoolExecutor(max_workers=browser_count)
+
+        # Añadir el trabajo al scheduler solo si no está ya presente
+        if not self.scheduler.get_job('bot_cycle'):
+            self.scheduler.add_job(self.run_bot_all, 'interval', minutes=2, id='bot_cycle', replace_existing=True)
+            logging.info("Job 'bot_cycle' añadido al scheduler.")
+        else:
+            logging.info("Job 'bot_cycle' ya existe en el scheduler.")
+
+        self.bot_running = True
+        QMessageBox.information(self, "Ciclo Automático", "El ciclo automático del bot se ha habilitado.")
+        self.run_bot_all_button.setEnabled(False)
+
+    def stop_bot_cycle(self):
+        """Detiene el ciclo automático del bot."""
+        if self.scheduler.get_job('bot_cycle'):
+            try:
+                self.scheduler.remove_job('bot_cycle')
+                logging.info("Job 'bot_cycle' removido del scheduler.")
+            except Exception as e:
+                logging.error(f"No se pudo detener el ciclo automático: {e}")
+        else:
+            logging.info("Job 'bot_cycle' no existe en el scheduler.")
+
+        self.bot_running = False
+        QMessageBox.information(self, "Ciclo Automático", "El ciclo automático del bot se ha deshabilitado.")
+        self.run_bot_all_button.setEnabled(True)
+
+    def get_users_from_db(self):
+        """Obtiene los usuarios asociados al usuario que inició sesión desde la base de datos."""
+        try:
+            users = get_users_from_db(self.user_id)
+            return users
+        except mysql.connector.Error as e:
+            logging.error(f"Error al obtener usuarios de la base de datos: {e}")
+            QMessageBox.critical(self, "Error", "Error al obtener usuarios de la base de datos.")
+            return []
+
+    @pyqtSlot(str)
+    def append_log(self, message):
+        """Agrega un mensaje de log al widget de texto."""
+        self.log_output.append(message)
+
+    @pyqtSlot(str)
+    def on_bot_completed(self, message):
+        """Muestra un mensaje cuando el bot termina."""
+        QMessageBox.information(self, "Completado", message)
+
+    @pyqtSlot(str)
+    def on_bot_error(self, error_message):
+        """Muestra un mensaje cuando ocurre un error en el bot."""
+        QMessageBox.critical(self, "Error", f"Error en el bot: {error_message}")
+
+    @pyqtSlot(str)
+    def on_bot_warning(self, warning_message):
+        """Muestra una advertencia en la barra de estado."""
+        self.statusBar().showMessage(f"Advertencia: {warning_message}", 5000)  # Desaparece después de 5 segundos
+
+    def show_warning(self, message):
+        """Muestra una advertencia en la barra de estado."""
+        self.statusBar().showMessage(f"Advertencia: {message}", 5000)
+
+    def show_error(self, message):
+        """Muestra un error en la barra de estado."""
+        self.statusBar().showMessage(f"Error: {message}", 5000)
+
+    def closeEvent(self, event):
+        """Maneja el evento de cierre de la ventana principal."""
+        reply = QMessageBox.question(
+            self, 'Confirmar Cierre',
+            "¿Estás seguro de que deseas cerrar la aplicación?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+        )
+
+        if reply == QMessageBox.Yes:
+            logging.info("Cerrando la aplicación. Deteniendo bots y limpiando recursos...")
+
+            # Señalar a los bots que deben detenerse
+            stop_event.set()
+
+            # Detener el ciclo automático si está en ejecución
+            if self.bot_running:
+                self.stop_bot_cycle()
+
+            # Apagar el scheduler
+            if self.scheduler:
+                self.scheduler.shutdown(wait=False)
+                logging.info("Scheduler detenido.")
+
+            # Apagar el ThreadPoolExecutor si está en uso
+            if self.executor:
+                self.executor.shutdown(wait=True)  # Espera a que las tareas actuales terminen
+                logging.info("ThreadPoolExecutor detenido.")
+
+            event.accept()
+        else:
+            event.ignore()
+
+class UserManagementApp(QWidget):
+    """Gestión de usuarios en la interfaz."""
+    def __init__(self, user_id):
+        super().__init__()
+        self.user_id = user_id
+        layout = QVBoxLayout()
+
+        # Título
+        title = QLabel("Gestión de Usuarios")
+        title.setFont(QFont("Arial", 18))
+        layout.addWidget(title)
+
+        # Filtro por estado
+        filter_layout = QHBoxLayout()
+        self.filter_label = QLabel("Filtrar por Estado:")
+        self.filter_combo = QComboBox()
+        
+        self.filter_combo.addItem("Todos")
+        self.filter_combo.addItem("pending")
+        self.filter_combo.addItem("agendado")
+        self.filter_combo.addItem("authorized")  # Nuevo estado para autorizados
+        self.filter_button = QPushButton("Aplicar Filtro")
+        self.filter_button.clicked.connect(self.aplicar_filtro)
+
+        filter_layout.addWidget(self.filter_label)
+        filter_layout.addWidget(self.filter_combo)
+        filter_layout.addWidget(self.filter_button)
+        layout.addLayout(filter_layout)
+
+        # Tabla de usuarios
+        self.user_table = QTableWidget()
+        self.user_table.setColumnCount(7)  # Ajustado a 7 columnas
+        self.user_table.setHorizontalHeaderLabels(["ID", "Email", "Consulado", "Min Date", "Max Date", "Estado", "Autorizado"])
+        layout.addWidget(self.user_table)
+
+        # Botones de acción
+        buttons_layout = QHBoxLayout()
+        self.add_user_button = QPushButton("Añadir Usuario")
+        self.add_user_button.clicked.connect(self.abrir_crear_usuario)
+
+        self.edit_user_button = QPushButton("Editar Usuario")
+        self.edit_user_button.clicked.connect(self.abrir_editar_usuario)
+
+        self.delete_user_button = QPushButton("Eliminar Usuario")
+        self.delete_user_button.clicked.connect(self.eliminar_usuario)
+
+        self.authorize_user_button = QPushButton("Autorizar Usuario")
+        self.authorize_user_button.clicked.connect(self.autorizar_usuario)
+
+        self.refresh_button = QPushButton("Actualizar")
+        self.refresh_button.clicked.connect(self.cargar_usuarios)
+
+        buttons_layout.addWidget(self.add_user_button)
+        buttons_layout.addWidget(self.edit_user_button)
+        buttons_layout.addWidget(self.delete_user_button)
+        buttons_layout.addWidget(self.authorize_user_button)
+        buttons_layout.addWidget(self.refresh_button)
+        layout.addLayout(buttons_layout)
+
+        self.setLayout(layout)
+        self.cargar_usuarios()
+
+    def cargar_usuarios(self, status_filter=None):
+        """Carga usuarios desde la base de datos, opcionalmente filtrados por estado."""
+        try:
+            if status_filter == "Todos" or status_filter is None:
+                users = get_users_from_db(self.user_id)
+            else:
+                users = get_users_from_db(self.user_id, status_filter)
+            
+            # Limpiar la tabla
+            self.user_table.setRowCount(len(users))
+            self.user_table.setColumnCount(7)  # Ajustado a 7 columnas
+            self.user_table.setHorizontalHeaderLabels(["ID", "Email", "Consulado", "Min Date", "Max Date", "Estado", "Autorizado"])
+
+            for row_idx, row in enumerate(users):
+                self.user_table.setItem(row_idx, 0, QTableWidgetItem(str(row["id"])))
+                self.user_table.setItem(row_idx, 1, QTableWidgetItem(str(row["email"])))
+                self.user_table.setItem(row_idx, 2, QTableWidgetItem(str(row["consulate"])))
+                self.user_table.setItem(row_idx, 3, QTableWidgetItem(str(row["min_consulate_date"])))
+                self.user_table.setItem(row_idx, 4, QTableWidgetItem(str(row["max_consulate_date"])))
+                self.user_table.setItem(row_idx, 5, QTableWidgetItem(str(row["status"])))
+                autorizado = "Sí" if row.get("is_authorized") else "No"
+                self.user_table.setItem(row_idx, 6, QTableWidgetItem(autorizado))
+        except mysql.connector.Error as e:
+            logging.error(f"Error al cargar usuarios: {e}")
+            QMessageBox.critical(self, "Error", f"Error al cargar usuarios: {e}")
+
+    def aplicar_filtro(self):
+        """Aplica el filtro seleccionado en el combo box."""
+        status_filter = self.filter_combo.currentText()
+        self.cargar_usuarios(status_filter)
+
+    def abrir_crear_usuario(self):
+        """Abre la ventana para añadir un nuevo usuario."""
+        dialog = CreateUserDialog(self.user_id)
+        dialog.exec_()
+        self.cargar_usuarios()
+
+    def abrir_editar_usuario(self):
+        """Abre la ventana para editar un usuario seleccionado."""
+        selected_row = self.user_table.currentRow()
+        if selected_row == -1:
+            QMessageBox.warning(self, "Advertencia", "Por favor, selecciona un usuario para editar.")
+            return
+
+        user_id = self.user_table.item(selected_row, 0).text()
+        email = self.user_table.item(selected_row, 1).text()
+        consulate = self.user_table.item(selected_row, 2).text()
+        min_date = self.user_table.item(selected_row, 3).text()
+        max_date = self.user_table.item(selected_row, 4).text()
+        status = self.user_table.item(selected_row, 5).text()
+        is_authorized = self.user_table.item(selected_row, 6).text() == "Sí"
+
+        user_data = {
+            "id": user_id,
+            "email": email,
+            "consulate": consulate,
+            "min_date": min_date,
+            "max_date": max_date,
+            "status": status,
+            "is_authorized": is_authorized
+        }
+
+        dialog = EditUserDialog(user_data, self)
+        dialog.exec_()
+        self.cargar_usuarios()
+
+    def eliminar_usuario(self):
+        """Elimina un usuario seleccionado de la base de datos."""
+        selected_row = self.user_table.currentRow()
+        if selected_row == -1:
+            QMessageBox.warning(self, "Advertencia", "Por favor, selecciona un usuario para eliminar.")
+            return
+
+        user_id = self.user_table.item(selected_row, 0).text()
+
+        confirm = QMessageBox.question(
+            self, "Confirmar Eliminación",
+            f"¿Estás seguro de que deseas eliminar al usuario con ID {user_id}?",
+            QMessageBox.Yes | QMessageBox.No
+        )
+
+        if confirm == QMessageBox.No:
+            return
+
+        conn = conectar_db()
+        if not conn:
+            QMessageBox.critical(self, "Error", "No se pudo conectar a la base de datos.")
+            return
+
+        try:
+            cursor = conn.cursor()
+            query = "DELETE FROM user_appointments WHERE id = %s"
+            cursor.execute(query, (user_id,))
+            conn.commit()
+            conn.close()
+            QMessageBox.information(self, "Éxito", "Usuario eliminado correctamente.")
+            self.cargar_usuarios()
+        except mysql.connector.Error as e:
+            logging.error(f"Error al eliminar usuario: {e}")
+            QMessageBox.critical(self, "Error", f"No se pudo eliminar el usuario: {e}")
+
+    def autorizar_usuario(self):
+        """Autoriza un usuario seleccionado."""
+        selected_row = self.user_table.currentRow()
+        if selected_row == -1:
+            QMessageBox.warning(self, "Advertencia", "Por favor, selecciona un usuario para autorizar.")
+            return
+
+        user_id = self.user_table.item(selected_row, 0).text()
+        current_authorization = self.user_table.item(selected_row, 6).text() == "Sí"
+
+        # Alternar estado de autorización
+        new_authorization = not current_authorization
+        authorization_text = "Sí" if new_authorization else "No"
+
+        conn = conectar_db()
+        if not conn:
+            QMessageBox.critical(self, "Error", "No se pudo conectar a la base de datos.")
+            return
+
+        try:
+            cursor = conn.cursor()
+            query = """
+                UPDATE users 
+                SET is_authorized = %s 
+                WHERE id = (SELECT user_id FROM user_appointments WHERE id = %s)
+            """
+            cursor.execute(query, (new_authorization, user_id))
+            conn.commit()
+            conn.close()
+            QMessageBox.information(
+                self, 
+                "Éxito", 
+                f"Usuario {'autorizado' if new_authorization else 'desautorizado'} correctamente."
+            )
+            self.cargar_usuarios()
+        except mysql.connector.Error as e:
+            logging.error(f"Error al actualizar autorización del usuario: {e}")
+            QMessageBox.critical(self, "Error", f"No se pudo actualizar la autorización del usuario: {e}")
+
+class CreateUserDialog(QDialog):
+    """Ventana para añadir un nuevo usuario."""
+    def __init__(self, user_id):
+        super().__init__()
+        self.user_id = user_id
+        self.setWindowTitle("Crear Usuario")
+        self.setGeometry(400, 200, 400, 600)
+
+        layout = QVBoxLayout()
+
+        self.email_input = QLineEdit()
+        self.password_input = QLineEdit()
+        self.consulate_input = QLineEdit()
+        self.min_date_calendar = QCalendarWidget()
+        self.max_date_calendar = QCalendarWidget()
+        self.status_input = QLineEdit()
+        self.is_authorized_checkbox = QCheckBox("Autorizado para Acceder")
+        self.save_button = QPushButton("Guardar Usuario")
+        self.save_button.clicked.connect(self.guardar_usuario)
+
+        layout.addWidget(QLabel("Email:"))
+        layout.addWidget(self.email_input)
+        layout.addWidget(QLabel("Contraseña:"))
+        layout.addWidget(self.password_input)
+        layout.addWidget(QLabel("Consulado:"))
+        layout.addWidget(self.consulate_input)
+        layout.addWidget(QLabel("Fecha Mínima:"))
+        layout.addWidget(self.min_date_calendar)
+        layout.addWidget(QLabel("Fecha Máxima:"))
+        layout.addWidget(self.max_date_calendar)
+        layout.addWidget(QLabel("Estado:"))
+        layout.addWidget(self.status_input)
+        layout.addWidget(self.is_authorized_checkbox)
+        layout.addWidget(self.save_button)
+
+        self.setLayout(layout)
+
+    def guardar_usuario(self):
+        """Guarda un nuevo usuario en la base de datos."""
+        if stop_event.is_set():
+            logging.info("Ejecución detenida. No se puede crear un nuevo usuario.")
+            return
+
+        email = self.email_input.text().strip()
+        password = self.password_input.text().strip()
+        consulate = self.consulate_input.text().strip() or "Lima"
+        min_date = self.min_date_calendar.selectedDate().toString("yyyy-MM-dd")
+        max_date = self.max_date_calendar.selectedDate().toString("yyyy-MM-dd")
+        status = self.status_input.text().strip() or "pending"
+        is_authorized = self.is_authorized_checkbox.isChecked()
+
+        if not email or not password or not status:
+            QMessageBox.warning(self, "Advertencia", "Todos los campos son obligatorios.")
+            return
+
+        conn = conectar_db()
+        if not conn:
+            QMessageBox.critical(self, "Error", "No se pudo conectar a la base de datos.")
+            return
+
+        try:
+            cursor = conn.cursor()
+            query = """
+                INSERT INTO user_appointments (user_id, email, password, consulate, min_consulate_date, max_consulate_date, status, min_consulate_time, max_consulate_time)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """
+            # Asumiendo que se ingresarán horas por defecto si no se proporcionan
+            default_min_time = "09:00"
+            default_max_time = "17:00"
+            cursor.execute(query, (self.user_id, email, password, consulate, min_date, max_date, status, default_min_time, default_max_time))
+            # Obtener el último ID insertado
+            appointment_id = cursor.lastrowid
+
+            # Actualizar la autorización en la tabla users
+            query_auth = """
+                UPDATE users
+                SET is_authorized = %s
+                WHERE id = %s
+            """
+            cursor.execute(query_auth, (is_authorized, self.user_id))
+            conn.commit()
+            conn.close()
+            QMessageBox.information(self, "Éxito", "Usuario creado exitosamente.")
+            self.accept()
+        except mysql.connector.Error as e:
+            logging.error(f"Error al guardar usuario: {e}")
+            QMessageBox.critical(self, "Error", f"No se pudo guardar el usuario: {e}")
+
+class EditUserDialog(QDialog):
+    """Ventana para editar un usuario existente."""
+    def __init__(self, user_data, parent=None):
+        super().__init__(parent)
+        self.user_data = user_data
+        self.setWindowTitle("Editar Usuario")
+        self.setGeometry(400, 200, 400, 600)
+
+        layout = QVBoxLayout()
+
+        self.email_input = QLineEdit()
+        self.email_input.setText(self.user_data["email"])
+
+        self.consulate_input = QLineEdit()
+        self.consulate_input.setText(self.user_data["consulate"])
+
+        self.min_date_calendar = QCalendarWidget()
+        self.min_date_calendar.setSelectedDate(QDate.fromString(self.user_data["min_date"], "yyyy-MM-dd"))
+
+        self.max_date_calendar = QCalendarWidget()
+        self.max_date_calendar.setSelectedDate(QDate.fromString(self.user_data["max_date"], "yyyy-MM-dd"))
+
+        self.status_input = QLineEdit()
+        self.status_input.setText(self.user_data["status"])
+
+        self.is_authorized_checkbox = QCheckBox("Autorizado para Acceder")
+        self.is_authorized_checkbox.setChecked(self.user_data["is_authorized"])
+
+        self.save_button = QPushButton("Guardar Cambios")
+        self.save_button.clicked.connect(self.guardar_cambios)
+
+        layout.addWidget(QLabel("Email:"))
+        layout.addWidget(self.email_input)
+        layout.addWidget(QLabel("Consulado:"))
+        layout.addWidget(self.consulate_input)
+        layout.addWidget(QLabel("Fecha Mínima:"))
+        layout.addWidget(self.min_date_calendar)
+        layout.addWidget(QLabel("Fecha Máxima:"))
+        layout.addWidget(self.max_date_calendar)
+        layout.addWidget(QLabel("Estado:"))
+        layout.addWidget(self.status_input)
+        layout.addWidget(self.is_authorized_checkbox)
+        layout.addWidget(self.save_button)
+
+        self.setLayout(layout)
+
+    def guardar_cambios(self):
+        """Guarda los cambios realizados al usuario."""
+        if stop_event.is_set():
+            logging.info("Ejecución detenida. No se puede editar el usuario.")
+            return
+
+        new_email = self.email_input.text().strip()
+        new_consulate = self.consulate_input.text().strip() or "Lima"
+        new_min_date = self.min_date_calendar.selectedDate().toString("yyyy-MM-dd")
+        new_max_date = self.max_date_calendar.selectedDate().toString("yyyy-MM-dd")
+        new_status = self.status_input.text().strip() or "pending"
+        is_authorized = self.is_authorized_checkbox.isChecked()
+
+        if not new_email or not new_status:
+            QMessageBox.warning(self, "Advertencia", "Por favor, completa todos los campos obligatorios.")
+            return
+
+        conn = conectar_db()
+        if not conn:
+            QMessageBox.critical(self, "Error", "No se pudo conectar a la base de datos.")
+            return
+
+        try:
+            cursor = conn.cursor()
+            # Actualizar la cita en user_appointments
+            query = """
+                UPDATE user_appointments
+                SET email = %s, consulate = %s, min_consulate_date = %s, max_consulate_date = %s, status = %s
+                WHERE id = %s
+            """
+            cursor.execute(query, (new_email, new_consulate, new_min_date, new_max_date, new_status, self.user_data["id"]))
+
+            # Actualizar la autorización en la tabla users
+            query_auth = """
+                UPDATE users
+                SET is_authorized = %s
+                WHERE id = (SELECT user_id FROM user_appointments WHERE id = %s)
+            """
+            cursor.execute(query_auth, (is_authorized, self.user_data["id"]))
+
+            conn.commit()
+            conn.close()
+            QMessageBox.information(self, "Éxito", "Usuario actualizado exitosamente.")
+            self.accept()
+        except mysql.connector.Error as e:
+            logging.error(f"Error al actualizar usuario: {e}")
+            QMessageBox.critical(self, "Error", f"No se pudo actualizar el usuario: {e}")
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    login = LoginWindow()
+    login.show()
+    sys.exit(app.exec_())

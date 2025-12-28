@@ -1,0 +1,2433 @@
+tengo el siguiente codigo:
+ui.py
+# ui.py
+from PyQt5.QtWidgets import (
+    QApplication, QMainWindow, QVBoxLayout, QHBoxLayout, QPushButton, QTableWidget,
+    QTableWidgetItem, QWidget, QLabel, QLineEdit, QMessageBox, QDialog, QStackedWidget, QComboBox, QDateEdit
+)
+from PyQt5.QtCore import Qt, QDate, QThread, pyqtSignal
+from PyQt5.QtGui import QFont
+import mysql.connector
+import logging
+from hashlib import sha256
+import uuid
+from selenium_bot import ejecutar_flujo  # Importar la lógica del bot
+from apscheduler.schedulers.background import BackgroundScheduler
+
+# Configuración de logging
+logging.basicConfig(
+    level=logging.DEBUG,
+    format="%(asctime)s - %(levelname)s - %(message)s",
+    handlers=[
+        logging.FileHandler("app.log"),
+        logging.StreamHandler()
+    ]
+)
+
+# Configuración de la base de datos
+DB_CONFIG = {
+    'host': 'database-1.c3ms4mcgg48s.us-east-1.rds.amazonaws.com',
+    'user': 'root',
+    'password': 'Maria123',
+    'database': 'visa_bot_dbmx2'
+}
+
+def conectar_db():
+    """Conecta a la base de datos MySQL y devuelve la conexión."""
+    try:
+        conn = mysql.connector.connect(**DB_CONFIG, connect_timeout=10)
+        logging.info("Conexión a la base de datos exitosa.")
+        return conn
+    except mysql.connector.Error as e:
+        logging.error(f"Error conectando a la base de datos: {e}")
+        return None
+
+def obtener_device_id():
+    """Genera un identificador único basado en la dirección MAC del dispositivo."""
+    mac = uuid.getnode()
+    device_id = sha256(str(mac).encode()).hexdigest()
+    logging.info(f"Device ID generado: {device_id}")
+    return device_id
+
+# Listas de consulados
+# Listas de consulados
+CONSULADOS = [
+"Ciudad Juarez", "Guadalajara", "Hermosillo", "Matamoros", "Merida",
+    "Mexico City", "Monterrey", "Nogales", "Nuevo Laredo", "Tijuana"
+]
+
+CONSULADOS_ASC = [
+    "Ciudad Juarez ASC", "Guadalajara ASC", "Hermosillo ASC", "Matamoros ASC", "Merida ASC",
+    "Mexico City ASC", "Monterrey ASC", "Nogales ASC", "Nuevo Laredo ASC", "Tijuana ASC"
+]
+
+class LoginWindow(QMainWindow):
+    """Ventana principal para el inicio de sesión."""
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Inicio de Sesión")
+        self.setGeometry(300, 100, 400, 300)
+        self.setStyleSheet("""
+            QMainWindow {
+                background-color: #F5F5F5;
+            }
+            QLabel {
+                font-size: 14px;
+            }
+            QLineEdit {
+                font-size: 14px;
+                padding: 5px;
+                border: 1px solid #DDDDDD;
+                border-radius: 5px;
+            }
+            QPushButton {
+                font-size: 14px;
+                padding: 8px;
+                background-color: #4CAF50;
+                color: white;
+                border: none;
+                border-radius: 5px;
+            }
+            QPushButton:hover {
+                background-color: #45A049;
+            }
+        """)
+
+        layout = QVBoxLayout()
+        self.email_label = QLabel("Correo Electrónico:")
+        self.email_input = QLineEdit()
+
+        self.password_label = QLabel("Contraseña:")
+        self.password_input = QLineEdit()
+        self.password_input.setEchoMode(QLineEdit.Password)
+
+        self.login_button = QPushButton("Iniciar Sesión")
+        self.login_button.clicked.connect(self.verificar_credenciales)
+
+        layout.addWidget(self.email_label)
+        layout.addWidget(self.email_input)
+        layout.addWidget(self.password_label)
+        layout.addWidget(self.password_input)
+        layout.addWidget(self.login_button)
+
+        container = QWidget()
+        container.setLayout(layout)
+        self.setCentralWidget(container)
+
+    def verificar_credenciales(self):
+        """Verifica las credenciales ingresadas por el usuario y el Device ID."""
+        email = self.email_input.text().strip()
+        password = self.password_input.text().strip()
+        device_id = obtener_device_id()
+
+        conn = conectar_db()
+        if not conn:
+            QMessageBox.critical(self, "Error", "No se pudo conectar a la base de datos.")
+            return
+
+        try:
+            cursor = conn.cursor(dictionary=True)
+            
+            # Verificar credenciales del usuario
+            query = "SELECT id, device_id FROM users WHERE email = %s AND password = %s"
+            cursor.execute(query, (email, password))  # Comparar directamente si las contraseñas están en texto plano
+            user = cursor.fetchone()
+
+            if not user:
+                QMessageBox.critical(self, "Error", "Credenciales incorrectas.")
+                return
+
+            # Verificar si el Device ID coincide
+            if user["device_id"] and user["device_id"] != device_id:
+                QMessageBox.critical(
+                    self,
+                    "Error",
+                    "El inicio de sesión está restringido a un solo dispositivo."
+                )
+                return
+
+            # Si el Device ID está vacío, actualizarlo con el actual
+            if not user["device_id"]:
+                update_query = "UPDATE users SET device_id = %s WHERE id = %s"
+                cursor.execute(update_query, (device_id, user["id"]))
+                conn.commit()
+
+            QMessageBox.information(self, "Éxito", "Inicio de sesión exitoso.")
+            self.main_app = MainApp(user["id"], email)
+            self.main_app.show()
+            self.close()
+
+        except mysql.connector.Error as e:
+            logging.error(f"Error durante la verificación de credenciales: {e}")
+            QMessageBox.critical(self, "Error", "Hubo un problema al verificar las credenciales.")
+        finally:
+            conn.close()
+
+class MainApp(QMainWindow):
+    """Ventana principal para gestionar usuarios y ejecutar el bot."""
+    def __init__(self, user_id, email):
+        super().__init__()
+        self.setWindowTitle("Gestión de Usuarios")
+        self.setGeometry(100, 100, 1000, 700)
+        self.user_id = user_id
+        self.email = email
+        self.bot_thread = None  # Referencia al hilo del bot
+        self.bot_running = False  # Flag para evitar ejecuciones simultáneas
+
+        # Crear el scheduler para ejecutar el bot automáticamente
+        self.scheduler = BackgroundScheduler()
+        self.scheduler.start()
+
+        self.setStyleSheet("""
+            QMainWindow {
+                background-color: #FFFFFF;
+            }
+            QPushButton {
+                background-color: #3F51B5;
+                color: white;
+                border: none;
+                padding: 10px;
+                font-size: 14px;
+                border-radius: 5px;
+            }
+            QPushButton:hover {
+                background-color: #303F9F;
+            }
+            QLabel {
+                font-size: 16px;
+                font-weight: bold;
+            }
+            QTableWidget {
+                border: 1px solid #DDDDDD;
+                font-size: 14px;
+            }
+        """)
+
+        # Barra lateral y contenido dinámico
+        sidebar = QVBoxLayout()
+        self.users_button = QPushButton("Usuarios")
+        self.users_button.clicked.connect(self.mostrar_usuarios)
+
+        self.start_bot_button = QPushButton("Iniciar Bot")
+        self.start_bot_button.clicked.connect(self.iniciar_bot)
+
+        self.stop_bot_button = QPushButton("Detener Bot")
+        self.stop_bot_button.setEnabled(False)
+        self.stop_bot_button.clicked.connect(self.detener_bot)
+
+        self.logout_button = QPushButton("Cerrar Sesión")
+        self.logout_button.clicked.connect(self.cerrar_sesion)
+
+        sidebar.addWidget(self.users_button)
+        sidebar.addWidget(self.start_bot_button)
+        sidebar.addWidget(self.stop_bot_button)
+        sidebar.addWidget(self.logout_button)
+        sidebar.addStretch()
+
+        self.dynamic_content = QStackedWidget()
+
+        # Layout principal con barra lateral y contenido
+        main_layout = QVBoxLayout()
+        content_layout = QHBoxLayout()
+        content_layout.addLayout(sidebar, 1)
+        content_layout.addWidget(self.dynamic_content, 4)
+        main_layout.addLayout(content_layout)
+
+        # Agregar una etiqueta de estado
+        self.status_label = QLabel("Bot no iniciado.")
+        self.status_label.setAlignment(Qt.AlignLeft)
+        main_layout.addWidget(self.status_label)
+
+        container = QWidget()
+        container.setLayout(main_layout)
+        self.setCentralWidget(container)
+
+        self.mostrar_usuarios()
+
+    def mostrar_usuarios(self):
+        """Muestra la sección de gestión de usuarios."""
+        user_management = UserManagementApp(self.user_id)
+        self.dynamic_content.addWidget(user_management)
+        self.dynamic_content.setCurrentWidget(user_management)
+
+    def cerrar_sesion(self):
+        """Cierra la sesión y regresa a la pantalla de login."""
+        confirm = QMessageBox.question(
+            self, "Confirmar", "¿Deseas cerrar sesión?", QMessageBox.Yes | QMessageBox.No
+        )
+        if confirm == QMessageBox.Yes:
+            self.scheduler.shutdown()  # Detener el scheduler al cerrar sesión
+            self.close()
+            login = LoginWindow()
+            login.show()
+
+    def iniciar_bot(self):
+        """Inicia la ejecución del bot y configura el scheduler."""
+        if not self.bot_running:
+            self.agregar_tarea_repetitiva()
+            self.start_bot_button.setEnabled(False)
+            self.stop_bot_button.setEnabled(True)
+            self.status_label.setText("Bot iniciado y ejecutándose...")
+            logging.info("Bot iniciado y configurado para repetirse cada minuto.")
+        else:
+            logging.warning("El bot ya está en ejecución.")
+
+
+    def detener_bot(self):
+        """Detiene el bot y elimina la tarea programada."""
+        if self.scheduler:
+            self.scheduler.remove_all_jobs()
+        self.bot_running = False  # Asegurarse de que el flag esté en False
+        self.start_bot_button.setEnabled(True)
+        self.stop_bot_button.setEnabled(False)
+        self.status_label.setText("Bot detenido.")
+        logging.info("Bot detenido y tareas programadas eliminadas.")
+
+    def agregar_tarea_repetitiva(self):
+        """Configura el scheduler para ejecutar el bot cada minuto."""
+        self.scheduler.add_job(self.verificar_y_ejecutar_bot, 'interval', minutes=0.40, id='bot_task')
+
+    def verificar_y_ejecutar_bot(self):
+        """Verifica si el bot está ejecutándose antes de iniciar uno nuevo."""
+        if not self.bot_running:
+            self.ejecutar_bot_en_hilo()
+        else:
+            logging.info("El bot ya está en ejecución. Esperando a que termine para la siguiente ejecución.")
+
+    def ejecutar_bot_en_hilo(self):
+        """Ejecuta el bot en un hilo separado."""
+
+        class BotWorker(QThread):
+            bot_completed = pyqtSignal(str)
+            bot_error = pyqtSignal(str)
+
+            def __init__(self, user_id):
+                super().__init__()
+                self.user_id = user_id
+
+            def run(self):
+                try:
+                    ejecutar_flujo(self.user_id)  # Procesar usuarios asociados al user_id
+                    self.bot_completed.emit("El bot ha terminado de procesar los usuarios asociados.")
+                except Exception as e:
+                    logging.error(f"Error en el bot: {e}")
+                    self.bot_error.emit(str(e))
+
+        self.bot_thread = BotWorker(self.user_id)
+        self.bot_thread.bot_completed.connect(self.on_bot_completed)
+        self.bot_thread.bot_error.connect(self.on_bot_error)
+        self.bot_running = True  # Marcar que el bot está en ejecución
+        self.bot_thread.start()
+
+    def on_bot_completed(self, message):
+        """Actualiza el estado cuando el bot termina."""
+        logging.info(message)
+        self.status_label.setText("Bot ha terminado de procesar los usuarios.")
+        self.bot_running = False  # Marcar que el bot ha terminado
+
+    def on_bot_error(self, error_message):
+        """Actualiza el estado cuando ocurre un error en el bot."""
+        logging.error(f"Error en el bot: {error_message}")
+        self.status_label.setText(f"Error en el bot: {error_message}")
+        self.bot_running = False  # Marcar que el bot ha terminado
+
+class UserManagementApp(QWidget):
+    """Gestión de usuarios en la interfaz."""
+    def __init__(self, user_id):
+        super().__init__()
+        self.user_id = user_id
+        layout = QVBoxLayout()
+
+        # Filtro por estado
+        filter_layout = QHBoxLayout()
+        self.filter_label = QLabel("Filtrar por Estado:")
+        self.filter_combo = QComboBox()
+        self.filter_combo.addItem("Todos")
+        self.filter_combo.addItem("Pending")
+        self.filter_combo.addItem("Agendado")
+        self.filter_button = QPushButton("Aplicar Filtro")
+        self.filter_button.clicked.connect(self.aplicar_filtro)
+
+        filter_layout.addWidget(self.filter_label)
+        filter_layout.addWidget(self.filter_combo)
+        filter_layout.addWidget(self.filter_button)
+        layout.addLayout(filter_layout)
+
+        # Tabla de usuarios
+        self.user_table = QTableWidget()
+        self.user_table.setColumnCount(9)
+        self.user_table.setHorizontalHeaderLabels([
+            "ID", "Email", "Min Date", "Max Date", "Estado", "Consulado",
+            "Consulado ASC", "ASC Min Date", "ASC Max Date"
+        ])
+        layout.addWidget(self.user_table)
+
+        # Botones de acción
+        buttons_layout = QHBoxLayout()
+        self.add_user_button = QPushButton("Añadir Usuario")
+        self.add_user_button.clicked.connect(self.abrir_crear_usuario)
+        self.edit_user_button = QPushButton("Editar Usuario")
+        self.edit_user_button.clicked.connect(self.abrir_editar_usuario)
+        self.delete_user_button = QPushButton("Eliminar Usuario")
+        self.delete_user_button.clicked.connect(self.eliminar_usuario)
+
+        buttons_layout.addWidget(self.add_user_button)
+        buttons_layout.addWidget(self.edit_user_button)
+        buttons_layout.addWidget(self.delete_user_button)
+        layout.addLayout(buttons_layout)
+
+        self.setLayout(layout)
+        self.cargar_usuarios()
+
+    def aplicar_filtro(self):
+        """Aplica el filtro seleccionado en el combo box."""
+        status_filter = self.filter_combo.currentText()
+        if status_filter == "Todos":
+            self.cargar_usuarios()
+        else:
+            self.cargar_usuarios(status_filter)
+
+    def cargar_usuarios(self, status_filter=None):
+        """Carga usuarios desde la base de datos, opcionalmente filtrados por estado."""
+        conn = conectar_db()
+        if not conn:
+            QMessageBox.critical(self, "Error", "No se pudo conectar a la base de datos.")
+            return
+
+        try:
+            cursor = conn.cursor(dictionary=True)
+            if status_filter:
+                query = """
+                    SELECT id, email, min_consulate_date, max_consulate_date, status, consulate, 
+                           consulate_asc, min_asc_date, max_asc_date
+                    FROM user_appointments
+                    WHERE user_id = %s AND status = %s
+                """
+                cursor.execute(query, (self.user_id, status_filter))
+            else:
+                query = """
+                    SELECT id, email, min_consulate_date, max_consulate_date, status, consulate, 
+                           consulate_asc, min_asc_date, max_asc_date
+                    FROM user_appointments
+                    WHERE user_id = %s
+                """
+                cursor.execute(query, (self.user_id,))
+
+            rows = cursor.fetchall()
+            conn.close()
+
+            self.user_table.setRowCount(len(rows))
+            for row_idx, row in enumerate(rows):
+                for col_idx, key in enumerate(["id", "email", "min_consulate_date", "max_consulate_date", "status", 
+                                               "consulate", "consulate_asc", "min_asc_date", "max_asc_date"]):
+                    self.user_table.setItem(row_idx, col_idx, QTableWidgetItem(str(row[key])))
+        except mysql.connector.Error as e:
+            logging.error(f"Error al cargar usuarios: {e}")
+            QMessageBox.critical(self, "Error", f"Error al cargar usuarios: {e}")
+
+    def abrir_crear_usuario(self):
+        """Abre la ventana para añadir un nuevo usuario."""
+        dialog = CreateUserDialog(self.user_id)
+        dialog.exec_()
+        self.cargar_usuarios()
+
+    def abrir_editar_usuario(self):
+        """Abre la ventana para editar un usuario seleccionado."""
+        selected_row = self.user_table.currentRow()
+        if selected_row == -1:
+            QMessageBox.warning(self, "Advertencia", "Selecciona un usuario para editar.")
+            return
+        user_data = {
+            "id": self.user_table.item(selected_row, 0).text(),
+            "email": self.user_table.item(selected_row, 1).text(),
+            "min_date": self.user_table.item(selected_row, 2).text(),
+            "max_date": self.user_table.item(selected_row, 3).text(),
+            "status": self.user_table.item(selected_row, 4).text(),
+            "consulate": self.user_table.item(selected_row, 5).text(),
+            "consulate_asc": self.user_table.item(selected_row, 6).text(),
+            "min_asc_date": self.user_table.item(selected_row, 7).text(),
+            "max_asc_date": self.user_table.item(selected_row, 8).text()
+        }
+        dialog = EditUserDialog(user_data)
+        dialog.exec_()
+        self.cargar_usuarios()
+
+    def eliminar_usuario(self):
+        """Elimina un usuario seleccionado."""
+        selected_row = self.user_table.currentRow()
+        if selected_row == -1:
+            QMessageBox.warning(self, "Advertencia", "Selecciona un usuario para eliminar.")
+            return
+        user_id = self.user_table.item(selected_row, 0).text()
+        confirm = QMessageBox.question(self, "Confirmar", f"¿Eliminar usuario ID {user_id}?", QMessageBox.Yes | QMessageBox.No)
+        if confirm == QMessageBox.No:
+            return
+        conn = conectar_db()
+        if not conn:
+            QMessageBox.critical(self, "Error", "No se pudo conectar a la base de datos.")
+            return
+        try:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM user_appointments WHERE id = %s", (user_id,))
+            conn.commit()
+            conn.close()
+            QMessageBox.information(self, "Éxito", "Usuario eliminado correctamente.")
+            self.cargar_usuarios()
+        except mysql.connector.Error as e:
+            logging.error(f"Error al eliminar usuario: {e}")
+            QMessageBox.critical(self, "Error", f"Error al eliminar usuario: {e}")
+
+class CreateUserDialog(QDialog):
+    """Formulario de creación de usuarios."""
+    def __init__(self, user_id):
+        super().__init__()
+        self.user_id = user_id
+        self.setWindowTitle("Crear Usuario")
+        self.setGeometry(400, 200, 400, 500)
+
+        layout = QVBoxLayout()
+
+        # Campos del formulario
+        self.email_input = QLineEdit()
+        self.password_input = QLineEdit()
+        self.min_date_edit = QDateEdit()
+        self.min_date_edit.setCalendarPopup(True)
+        self.min_date_edit.setDate(QDate.currentDate())
+
+        self.max_date_edit = QDateEdit()
+        self.max_date_edit.setCalendarPopup(True)
+        self.max_date_edit.setDate(QDate.currentDate())
+
+        self.min_asc_date_edit = QDateEdit()
+        self.min_asc_date_edit.setCalendarPopup(True)
+        self.min_asc_date_edit.setDate(QDate.currentDate())
+
+        self.max_asc_date_edit = QDateEdit()
+        self.max_asc_date_edit.setCalendarPopup(True)
+        self.max_asc_date_edit.setDate(QDate.currentDate())
+
+        self.status_input = QLineEdit()
+
+        # Selector de Consulado
+        self.consulate_combo = QComboBox()
+        self.consulate_combo.addItems(CONSULADOS)
+
+        # Selector de Consulado ASC
+        self.consulate_asc_combo = QComboBox()
+        self.consulate_asc_combo.addItems(CONSULADOS_ASC)
+
+        self.save_button = QPushButton("Guardar Usuario")
+        self.save_button.clicked.connect(self.guardar_usuario)
+
+        # Agregar widgets al diseño
+        layout.addWidget(QLabel("Email:"))
+        layout.addWidget(self.email_input)
+        layout.addWidget(QLabel("Contraseña:"))
+        layout.addWidget(self.password_input)
+        layout.addWidget(QLabel("Fecha Mínima:"))
+        layout.addWidget(self.min_date_edit)
+        layout.addWidget(QLabel("Fecha Máxima:"))
+        layout.addWidget(self.max_date_edit)
+        layout.addWidget(QLabel("Fecha ASC Mínima:"))
+        layout.addWidget(self.min_asc_date_edit)
+        layout.addWidget(QLabel("Fecha ASC Máxima:"))
+        layout.addWidget(self.max_asc_date_edit)
+        layout.addWidget(QLabel("Estado:"))
+        layout.addWidget(self.status_input)
+        layout.addWidget(QLabel("Consulado:"))
+        layout.addWidget(self.consulate_combo)
+        layout.addWidget(QLabel("Consulado ASC:"))
+        layout.addWidget(self.consulate_asc_combo)
+        layout.addWidget(self.save_button)
+
+        self.setLayout(layout)
+
+    def guardar_usuario(self):
+        """Guarda un nuevo usuario en la base de datos."""
+        email = self.email_input.text().strip()
+        password = self.password_input.text().strip()
+        min_date = self.min_date_edit.date().toString("yyyy-MM-dd")
+        max_date = self.max_date_edit.date().toString("yyyy-MM-dd")
+        min_asc_date = self.min_asc_date_edit.date().toString("yyyy-MM-dd")
+        max_asc_date = self.max_asc_date_edit.date().toString("yyyy-MM-dd")
+        status = self.status_input.text().strip()
+        consulate = self.consulate_combo.currentText()
+        consulate_asc = self.consulate_asc_combo.currentText()
+
+        if not email or not password or not status:
+            QMessageBox.warning(self, "Advertencia", "Todos los campos son obligatorios.")
+            return
+
+        conn = conectar_db()
+        if not conn:
+            QMessageBox.critical(self, "Error", "No se pudo conectar a la base de datos.")
+            return
+
+        try:
+            cursor = conn.cursor()
+            query = """
+                INSERT INTO user_appointments 
+                (user_id, email, password, min_consulate_date, max_consulate_date, min_asc_date, max_asc_date, 
+                 status, consulate, consulate_asc)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """
+            cursor.execute(query, (self.user_id, email, password, min_date, max_date, min_asc_date, max_asc_date, 
+                                   status, consulate, consulate_asc))
+            conn.commit()
+            conn.close()
+            QMessageBox.information(self, "Éxito", "Usuario creado exitosamente.")
+            self.accept()
+        except mysql.connector.Error as e:
+            logging.error(f"Error al guardar usuario: {e}")
+            QMessageBox.critical(self, "Error", f"No se pudo guardar el usuario: {e}")
+
+class EditUserDialog(QDialog):
+    """Formulario de edición de usuarios."""
+    def __init__(self, user_data, parent=None):
+        super().__init__(parent)
+        self.user_data = user_data
+        self.setWindowTitle("Editar Usuario")
+        self.setGeometry(400, 200, 400, 600)
+
+        layout = QVBoxLayout()
+
+        # Campos prellenados
+        self.email_input = QLineEdit()
+        self.email_input.setText(self.user_data["email"])
+
+        self.password_input = QLineEdit()
+        self.password_input.setText("********")  # No mostramos la contraseña real.
+
+        self.min_date_edit = QDateEdit()
+        self.min_date_edit.setCalendarPopup(True)
+        self.min_date_edit.setDate(QDate.fromString(self.user_data["min_date"], "yyyy-MM-dd"))
+
+        self.max_date_edit = QDateEdit()
+        self.max_date_edit.setCalendarPopup(True)
+        self.max_date_edit.setDate(QDate.fromString(self.user_data["max_date"], "yyyy-MM-dd"))
+
+        self.min_asc_date_edit = QDateEdit()
+        self.min_asc_date_edit.setCalendarPopup(True)
+        self.min_asc_date_edit.setDate(QDate.fromString(self.user_data["min_asc_date"], "yyyy-MM-dd"))
+
+        self.max_asc_date_edit = QDateEdit()
+        self.max_asc_date_edit.setCalendarPopup(True)
+        self.max_asc_date_edit.setDate(QDate.fromString(self.user_data["max_asc_date"], "yyyy-MM-dd"))
+
+        self.status_input = QLineEdit()
+        self.status_input.setText(self.user_data["status"])
+
+        # Selector de Consulado
+        self.consulate_combo = QComboBox()
+        self.consulate_combo.addItems(CONSULADOS)
+        self.consulate_combo.setCurrentText(self.user_data["consulate"])
+
+        # Selector de Consulado ASC
+        self.consulate_asc_combo = QComboBox()
+        self.consulate_asc_combo.addItems(CONSULADOS_ASC)
+        self.consulate_asc_combo.setCurrentText(self.user_data["consulate_asc"])
+
+        self.save_button = QPushButton("Guardar Cambios")
+        self.save_button.clicked.connect(self.guardar_cambios)
+
+        # Agregar widgets al diseño
+        layout.addWidget(QLabel("Email:"))
+        layout.addWidget(self.email_input)
+        layout.addWidget(QLabel("Contraseña:"))
+        layout.addWidget(self.password_input)
+        layout.addWidget(QLabel("Fecha Mínima:"))
+        layout.addWidget(self.min_date_edit)
+        layout.addWidget(QLabel("Fecha Máxima:"))
+        layout.addWidget(self.max_date_edit)
+        layout.addWidget(QLabel("Fecha ASC Mínima:"))
+        layout.addWidget(self.min_asc_date_edit)
+        layout.addWidget(QLabel("Fecha ASC Máxima:"))
+        layout.addWidget(self.max_asc_date_edit)
+        layout.addWidget(QLabel("Estado:"))
+        layout.addWidget(self.status_input)
+        layout.addWidget(QLabel("Consulado:"))
+        layout.addWidget(self.consulate_combo)
+        layout.addWidget(QLabel("Consulado ASC:"))
+        layout.addWidget(self.consulate_asc_combo)
+        layout.addWidget(self.save_button)
+
+        self.setLayout(layout)
+
+    def guardar_cambios(self):
+        """Guarda los cambios realizados al usuario."""
+        email = self.email_input.text().strip()
+        min_date = self.min_date_edit.date().toString("yyyy-MM-dd")
+        max_date = self.max_date_edit.date().toString("yyyy-MM-dd")
+        min_asc_date = self.min_asc_date_edit.date().toString("yyyy-MM-dd")
+        max_asc_date = self.max_asc_date_edit.date().toString("yyyy-MM-dd")
+        status = self.status_input.text().strip()
+        consulate = self.consulate_combo.currentText()
+        consulate_asc = self.consulate_asc_combo.currentText()
+
+        if not email or not status:
+            QMessageBox.warning(self, "Advertencia", "Por favor, completa todos los campos obligatorios.")
+            return
+
+        conn = conectar_db()
+        if not conn:
+            QMessageBox.critical(self, "Error", "No se pudo conectar a la base de datos.")
+            return
+
+        try:
+            cursor = conn.cursor()
+            query = """
+                UPDATE user_appointments
+                SET email = %s, min_consulate_date = %s, max_consulate_date = %s, 
+                    min_asc_date = %s, max_asc_date = %s, status = %s, 
+                    consulate = %s, consulate_asc = %s
+                WHERE id = %s
+            """
+            cursor.execute(query, (email, min_date, max_date, min_asc_date, max_asc_date, 
+                                   status, consulate, consulate_asc, self.user_data["id"]))
+            conn.commit()
+            conn.close()
+            QMessageBox.information(self, "Éxito", "Usuario actualizado exitosamente.")
+            self.accept()
+        except mysql.connector.Error as e:
+            logging.error(f"Error al actualizar usuario: {e}")
+            QMessageBox.critical(self, "Error", f"No se pudo actualizar el usuario: {e}")
+
+if __name__ == "__main__":
+    app = QApplication([])
+    login = LoginWindow()
+    login.show()
+    app.exec_()
+
+
+y este es mi selenium:
+import time
+import random
+import logging
+import mysql.connector
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.common.exceptions import NoSuchElementException, TimeoutException, ElementNotInteractableException, ElementClickInterceptedException
+from selenium.webdriver.chrome.service import Service
+from webdriver_manager.chrome import ChromeDriverManager  # Usar WebDriver para Chrome
+from selenium import webdriver
+from datetime import datetime, time as dt_time, timedelta
+from apscheduler.schedulers.blocking import BlockingScheduler
+import pytz
+
+# Configurar logger
+logging.basicConfig(level=logging.INFO)
+
+# Definir la zona horaria
+timezone = pytz.timezone('America/Mexico_City')
+
+# Función para agregar retrasos aleatorios
+def random_sleep(min_seconds=0.5, max_seconds=1.5):
+    time.sleep(random.uniform(min_seconds, max_seconds))
+
+# Función para convertir las horas a datetime.time
+def convertir_hora(hora):
+    """Convertir un valor a datetime.time, ya sea timedelta o string."""
+    if isinstance(hora, timedelta):
+        total_seconds = hora.total_seconds()
+        horas = total_seconds // 3600
+        minutos = (total_seconds % 3600) // 60
+        return dt_time(int(horas), int(minutos))
+    elif isinstance(hora, str):
+        try:
+            return datetime.strptime(hora, "%H:%M").time()
+        except ValueError as e:
+            logging.error(f"Error al convertir hora: {e}")
+            return None
+    else:
+        logging.error(f"Tipo de hora no manejado: {type(hora)}")
+        return None
+
+# Conectar a la base de datos MySQL
+def get_users_from_db(user_id):
+    """Obtiene usuarios con citas pendientes asociados al user_id desde la base de datos."""
+    try:
+        conn = mysql.connector.connect(
+            host='database-1.c3ms4mcgg48s.us-east-1.rds.amazonaws.com',
+            user='root',
+            password='Maria123',
+            database='visa_bot_dbmx2'
+        )
+        cursor = conn.cursor(dictionary=True)
+        cursor.execute("""
+            SELECT 
+                telegram_user_id, email, password, consulate, consulate_asc,
+                min_consulate_date, max_consulate_date, min_consulate_time, 
+                max_consulate_time, min_asc_date, max_asc_date, 
+                min_asc_time, max_asc_time
+            FROM user_appointments 
+            WHERE status = 'pending' AND user_id = %s
+        """, (user_id,))
+        users = cursor.fetchall()
+        conn.close()
+        return users
+    except mysql.connector.Error as err:
+        logging.error(f"Error conectando a la base de datos: {err}")
+        return []
+
+
+
+class VisaAppointmentBot:
+    def __init__(self, email, password):
+        self.email = email
+        self.password = password
+
+        # Configurar navegador para Chrome
+        service = Service(ChromeDriverManager().install())
+        chrome_options = webdriver.ChromeOptions()
+
+        # Evita detección de automatización
+        chrome_options.add_argument("--disable-blink-features=AutomationControlled")
+        chrome_options.add_argument("--start-maximized")
+        chrome_options.add_argument("--disable-infobars")
+        #chrome_options.add_argument("--headless")  # Modo sin cabeza para Ubuntu (no GUI)
+        chrome_options.add_argument("--no-sandbox")
+        chrome_options.add_argument("--disable-dev-shm-usage")
+        chrome_options.add_argument("--disable-animations")
+        chrome_options.add_argument("--disable-gpu")
+        chrome_options.add_argument("--disable-features=PaintHolding")
+
+        try:
+            self.driver = webdriver.Chrome(service=service, options=chrome_options)
+            logging.info("Navegador Chrome inicializado correctamente.")
+        except Exception as e:
+            logging.error(f"Error al inicializar el navegador: {e}")
+            raise
+
+        # Eliminar la propiedad 'webdriver' para evitar la detección de bots
+        self.driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
+            'source': '''
+                Object.defineProperty(navigator, 'webdriver', {
+                    get: () => undefined
+                })
+            '''
+        })
+
+    def iniciar_sesion(self):
+        try:
+            self.driver.get('https://ais.usvisa-info.com/es-mx/niv/users/sign_in')
+
+            # Ingresar el correo
+            email_field = WebDriverWait(self.driver, 2, poll_frequency=0.2).until(
+                EC.presence_of_element_located((By.ID, 'user_email'))
+            )
+            email_field.send_keys(self.email)
+            random_sleep()
+
+            # Ingresar la contraseña
+            password_field = self.driver.find_element(By.ID, 'user_password')
+            password_field.send_keys(self.password)
+            random_sleep()
+
+            # Aceptar los términos y condiciones
+            tc_checkbox = self.driver.find_element(By.ID, 'policy_confirmed')
+            self.driver.execute_script("arguments[0].click();", tc_checkbox)
+            random_sleep()
+
+            # Hacer clic en "Iniciar sesión"
+            login_button = self.driver.find_element(By.NAME, 'commit')
+            login_button.click()
+
+            logging.info(f"Sesión iniciada para el usuario: {self.email}")
+        except Exception as e:
+            logging.error(f"Error al iniciar sesión: {e}")
+
+    def reintentar_si_ocupado(self, retries=5, delay=30):
+        for _ in range(retries):
+            try:
+                random_sleep()
+                mensaje_ocupado = self.driver.find_elements(By.XPATH, "//*[contains(text(), 'El sistema está ocupado')]")
+
+                if mensaje_ocupado:
+                    logging.info("El sistema está ocupado. Esperando antes de reintentar...")
+                    random_sleep(30, 60)
+                    self.driver.refresh()
+                else:
+                    logging.info("El sistema está disponible.")
+                    return True
+
+            except NoSuchElementException:
+                return True
+
+        logging.error("No se pudo acceder después de varios reintentos.")
+        return False
+
+    def continuar_informacion_general(self):
+        if self.reintentar_si_ocupado():
+            try:
+                continue_button = WebDriverWait(self.driver, 2, poll_frequency=0.2).until(
+                    EC.element_to_be_clickable((By.XPATH, "//a[contains(@class, 'button primary small') and contains(text(), 'Continuar')]"))
+                )
+                continue_button.click()
+                logging.info("Se continuó correctamente en el proceso de información general.")
+            except (NoSuchElementException, TimeoutException) as e:
+                logging.error(f"Error al continuar en la información general: {e}")
+        else:
+            logging.error("El sistema no está disponible tras varios reintentos.")
+
+    def seleccionar_opcion_programar_o_reprogramar(self):
+        """Selecciona la opción de programar o reprogramar cita."""
+        random_sleep()
+        try:
+            programar_cita_accordion = WebDriverWait(self.driver, 2, poll_frequency=0.2).until(
+                EC.element_to_be_clickable((By.XPATH, "//a[@class='accordion-title' and contains(., 'Programe la cita')]"))
+            )
+            self.driver.execute_script("arguments[0].scrollIntoView(true);", programar_cita_accordion)
+            programar_cita_accordion.click()
+            random_sleep(2, 4)
+
+            programar_cita_boton = WebDriverWait(self.driver, 2, poll_frequency=0.2).until(
+                EC.element_to_be_clickable((By.XPATH, "//a[@class='button small primary small-only-expanded' and contains(text(), 'Programe la cita')]"))
+            )
+            self.driver.execute_script("arguments[0].scrollIntoView(true);", programar_cita_boton)
+            programar_cita_boton.click()
+
+        # Verificar y hacer clic en el botón "Continuar" si aparece
+            self.verificar_y_hacer_click_continuar()
+
+        except (NoSuchElementException, TimeoutException):
+            logging.error("No se encontró la opción 'Programe la cita'. Intentando con 'Reprogramar cita'...")
+            self.expandir_reprogramar_cita()
+
+            try:
+                self.click_boton_reprogramar()
+
+            # Verificar y hacer clic en el botón "Continuar" si aparece
+                self.verificar_y_hacer_click_continuar()
+            except NoSuchElementException:
+                logging.error("No se encontró la opción 'Reprogramar cita'.")
+    def verificar_y_hacer_click_continuar(self):
+        """Verifica si el botón 'Continuar' está presente y hace clic en él."""
+        try:
+            # Esperar a que el botón 'Continuar' aparezca
+            continuar_button = WebDriverWait(self.driver, 1, poll_frequency=0.2).until(
+                EC.element_to_be_clickable((By.XPATH, "//input[@type='submit' and @name='commit' and @value='Continuar']"))
+            )
+            continuar_button.click()
+            logging.info("Botón 'Continuar' encontrado y clicado correctamente.")
+            random_sleep()
+        except TimeoutException:
+            logging.info("Botón 'Continuar' no encontrado, continuando con el flujo.")
+
+    def expandir_reprogramar_cita(self):
+        random_sleep()
+        try:
+            reprogramar_accordion = WebDriverWait(self.driver, 2, poll_frequency=0.2).until(
+                EC.presence_of_element_located((By.XPATH, "//a[@class='accordion-title' and contains(., 'Reprogramar cita')]"))
+            )
+            reprogramar_accordion.click()
+        except TimeoutException:
+            logging.error("No se pudo encontrar el acordeón de 'Reprogramar cita'.")
+
+    def click_boton_reprogramar(self):
+        try:
+            random_sleep()
+            reprogramar_button = WebDriverWait(self.driver, 2, poll_frequency=0.2).until(
+                EC.presence_of_element_located((By.XPATH, "//a[contains(@href, 'appointment') and contains(text(), 'Reprogramar cita')]"))
+            )
+            self.driver.execute_script("arguments[0].scrollIntoView(true);", reprogramar_button)
+            reprogramar_button.click()
+
+        except TimeoutException:
+            logging.error("No se encontró el botón 'Reprogramar cita'.")
+        except ElementClickInterceptedException:
+            self.driver.execute_script("arguments[0].click();", reprogramar_button)
+
+    def seleccionar_consulado(self, consulado):
+        random_sleep()
+        consulate_dropdown = self.driver.find_element(By.ID, 'appointments_consulate_appointment_facility_id')
+        consulate_dropdown.send_keys(consulado)
+
+    def seleccionar_fecha(self, calendario_id, min_fecha, max_fecha):
+        """
+        Selecciona una fecha en el calendario dentro de un rango especificado.
+        Cierra el navegador si se excede el rango de fechas permitido.
+        """
+        random_sleep(0.1, 0.3)  # Reducido el rango de tiempo
+
+        # Convertir min_fecha y max_fecha a datetime.date si son de tipo datetime.datetime
+        if isinstance(min_fecha, datetime):
+            min_fecha = min_fecha.date()
+        if isinstance(max_fecha, datetime):
+            max_fecha = max_fecha.date()
+
+        try:
+            # Asegurarse de que el campo del calendario esté visible y clicable
+            date_field = WebDriverWait(self.driver, 0.5, poll_frequency=0.05).until(
+                EC.element_to_be_clickable((By.ID, calendario_id))
+            )
+            self.driver.execute_script("arguments[0].scrollIntoView(true);", date_field)
+            random_sleep(0.1, 0.2)  # Menor espera
+
+            # Intentar hacer clic en el campo del calendario
+            try:
+                date_field.click()
+            except ElementNotInteractableException:
+                logging.warning("Elemento no interactuable, intentando con JavaScript.")
+                self.driver.execute_script("arguments[0].click();", date_field)
+
+            while True:
+                # Esperar a que el título del calendario esté visible
+                calendar_title = WebDriverWait(self.driver, 0.5, poll_frequency=0.05).until(
+                    EC.presence_of_element_located((By.CLASS_NAME, 'ui-datepicker-title'))
+                ).text
+                current_date = datetime.strptime(calendar_title, '%B %Y').date()
+
+                # Verificar si el mes actual está fuera del rango permitido
+                if current_date < min_fecha.replace(day=1):
+                    logging.info(f"Fecha actual {current_date.strftime('%B %Y')} es menor que el rango. Avanzando.")
+                    next_button = WebDriverWait(self.driver, 0.5, poll_frequency=0.05).until(
+                        EC.element_to_be_clickable((By.CLASS_NAME, "ui-datepicker-next"))
+                    )
+                    next_button.click()
+                    random_sleep(0.1, 0.3)  # Menor espera
+                    continue
+                elif current_date > max_fecha.replace(day=1):
+                    logging.info(f"Fecha actual {current_date.strftime('%B %Y')} es mayor que el rango. Retrocediendo.")
+                    prev_button = WebDriverWait(self.driver, 0.5, poll_frequency=0.05).until(
+                        EC.element_to_be_clickable((By.CLASS_NAME, "ui-datepicker-prev"))
+                    )
+                    prev_button.click()
+                    random_sleep(0.1, 0.3)  # Menor espera
+                    continue
+
+                # Buscar fechas disponibles en el mes actual
+                available_dates = self.driver.find_elements(By.XPATH, "//a[contains(@class, 'ui-state-default') and not(contains(@class, 'ui-state-disabled'))]")
+                for date in available_dates:
+                    day = int(date.text)
+                    fecha_seleccionada = datetime(current_date.year, current_date.month, day).date()
+
+                    if min_fecha <= fecha_seleccionada <= max_fecha:
+                        self.driver.execute_script("arguments[0].click();", date)
+                        logging.info(f"Fecha seleccionada correctamente: {fecha_seleccionada}")
+                        return
+
+                # Si no se encuentra ninguna fecha válida en el mes actual, avanzar al siguiente mes
+                logging.info(f"No se encontraron fechas válidas en {current_date.strftime('%B %Y')}. Avanzando al siguiente mes.")
+                next_button = WebDriverWait(self.driver, 0.5, poll_frequency=0.05).until(
+                    EC.element_to_be_clickable((By.CLASS_NAME, "ui-datepicker-next"))
+                )
+                next_button.click()
+                random_sleep(0.1, 0.3)  # Menor espera
+
+                # Verificar si se ha llegado al último mes del rango permitido
+                if current_date >= max_fecha.replace(day=1):
+                    logging.error(f"Se excedió el rango de fechas permitido ({min_fecha} - {max_fecha}). Cerrando navegador.")
+                    self.driver.quit()
+                    raise ValueError("No se encontraron fechas válidas dentro del rango permitido.")
+
+        except TimeoutException as te:
+            logging.error(f"Timeout al seleccionar fecha: {te}")
+            self.driver.quit()
+            raise
+        except ValueError as ve:
+            logging.error(f"Error al interpretar la fecha del calendario: {ve}")
+            self.driver.quit()
+            raise
+        except Exception as e:
+            logging.error(f"Error inesperado al seleccionar fecha: {e}")
+            self.driver.quit()
+            raise
+
+
+    def seleccionar_hora(self, time_dropdown_id, min_hora, max_hora):
+        """
+        Selecciona una hora en el desplegable dentro de un rango especificado.
+        """
+        random_sleep()
+        try:
+            # Esperar que el desplegable de horas esté presente y sea clicable
+            time_dropdown = WebDriverWait(self.driver, 3, poll_frequency=0.5).until(
+                EC.element_to_be_clickable((By.ID, time_dropdown_id))
+            )
+            self.driver.execute_script("arguments[0].scrollIntoView(true);", time_dropdown)
+            random_sleep()
+
+            # Expandir el menú de horas
+            time_dropdown.click()
+            random_sleep(3, 4)  # Agregar tiempo adicional para que las opciones se carguen
+
+            # Obtener las opciones de hora disponibles
+            time_options = time_dropdown.find_elements(By.TAG_NAME, 'option')
+
+            for option in time_options:
+                if option.get_attribute('value'):
+                    hora = datetime.strptime(option.get_attribute('value'), "%H:%M").time()
+                    if min_hora <= hora <= max_hora:
+                        logging.info(f"Hora seleccionada: {hora}")
+                        option.click()
+                        return
+
+            logging.warning("No se encontró ninguna hora válida dentro del rango especificado.")
+
+        except TimeoutException:
+            logging.error("Timeout al intentar seleccionar la hora.")
+        except Exception as e:
+            logging.error(f"Error inesperado al seleccionar la hora: {e}")
+
+
+    def seleccionar_hora_asc(self, time_dropdown_id, min_hora, max_hora):
+        """
+        Selecciona una hora en el desplegable para ASC dentro de un rango especificado.
+        """
+        random_sleep()
+        try:
+            # Esperar que el desplegable de horas esté presente y sea clicable
+            time_dropdown = WebDriverWait(self.driver, 3, poll_frequency=0.5).until(
+                EC.element_to_be_clickable((By.ID, time_dropdown_id))
+            )
+            self.driver.execute_script("arguments[0].scrollIntoView(true);", time_dropdown)
+            random_sleep()
+
+            # Expandir el menú de horas
+            time_dropdown.click()
+            random_sleep(3, 4)  # Agregar tiempo adicional para que las opciones se carguen
+
+            # Obtener las opciones de hora disponibles
+            time_options = time_dropdown.find_elements(By.TAG_NAME, 'option')
+
+            for option in time_options:
+                if option.get_attribute('value'):
+                    hora = datetime.strptime(option.get_attribute('value'), "%H:%M").time()
+                    if min_hora <= hora <= max_hora:
+                        logging.info(f"Hora ASC seleccionada: {hora}")
+                        option.click()
+                        return
+
+            logging.warning("No se encontró ninguna hora válida dentro del rango especificado.")
+
+        except TimeoutException:
+            logging.error("Timeout al intentar seleccionar la hora ASC.")
+        except Exception as e:
+            logging.error(f"Error inesperado al seleccionar la hora ASC: {e}")
+
+    def seleccionar_cita(self, consulado, min_fecha, max_fecha, min_hora, max_hora):
+        """Selecciona la cita para el consulado."""
+        random_sleep()
+        try:
+            # Seleccionar el consulado
+            logging.info(f"Seleccionando consulado: {consulado}")
+            self.seleccionar_consulado(consulado)
+
+            # Seleccionar la fecha para el consulado
+            logging.info(f"Buscando fecha para consulado entre {min_fecha} y {max_fecha}")
+            self.seleccionar_fecha('appointments_consulate_appointment_date', min_fecha, max_fecha)
+
+            # Seleccionar la hora para el consulado
+            logging.info(f"Buscando hora para consulado entre {min_hora} y {max_hora}")
+            self.seleccionar_hora('appointments_consulate_appointment_time', min_hora, max_hora)
+
+            logging.info(f"Cita del consulado seleccionada correctamente en {consulado}.")
+        except TimeoutException as te:
+            logging.error(f"Timeout al seleccionar cita del consulado: {te}")
+        except Exception as e:
+            logging.error(f"Error inesperado al seleccionar cita del consulado: {e}")
+
+    def seleccionar_cita_asc(self, consulado_asc, min_fecha, max_fecha, min_hora, max_hora):
+        """Selecciona la cita para ASC según los parámetros."""
+        random_sleep()
+        try:
+            # Seleccionar el consulado ASC
+            logging.info(f"Seleccionando consulado ASC: {consulado_asc}")
+            asc_dropdown = WebDriverWait(self.driver, 5, poll_frequency=0.2).until(
+                EC.presence_of_element_located((By.ID, 'appointments_asc_appointment_facility_id'))
+            )
+            self.driver.execute_script("arguments[0].scrollIntoView(true);", asc_dropdown)
+            asc_dropdown.click()
+            asc_dropdown.send_keys(consulado_asc)
+
+            # Seleccionar la fecha para ASC
+            logging.info(f"Buscando fecha para ASC entre {min_fecha} y {max_fecha}")
+            self.seleccionar_fecha('appointments_asc_appointment_date', min_fecha, max_fecha)
+
+            # Seleccionar la hora para ASC
+            logging.info(f"Buscando hora para ASC entre {min_hora} y {max_hora}")
+            self.seleccionar_hora('appointments_asc_appointment_time', min_hora, max_hora)
+
+            logging.info(f"Cita ASC seleccionada correctamente en {consulado_asc}.")
+        except TimeoutException as te:
+            logging.error(f"Timeout al seleccionar cita ASC: {te}")
+        except Exception as e:
+            logging.error(f"Error inesperado al seleccionar cita ASC: {e}")
+
+    def confirmar_agendamiento(self):
+        """Hace clic en el botón 'Confirmar' en la ventana de confirmación."""
+        try:
+            # Esperar a que el botón "Confirmar" aparezca y sea clicable
+            confirmar_button = WebDriverWait(self.driver, 2, poll_frequency=0.2).until(
+                EC.element_to_be_clickable((By.XPATH, "//a[@class='button alert' and contains(text(), 'Confirmar')]"))
+            )
+            confirmar_button.click()
+            logging.info("Agendamiento confirmado correctamente.")
+            random_sleep()
+        except TimeoutException:
+            logging.error("No se encontró el botón 'Confirmar' en la ventana de confirmación.")
+            raise
+    def confirmar_cita(self, email):
+        """Confirma la cita al hacer clic en el botón de programación y actualiza el estado en la base de datos."""
+        try:
+            # Hacer clic en el botón verde de "Programar" o "Reprogramar cita"
+            submit_button = WebDriverWait(self.driver, 2, poll_frequency=0.2).until(
+                EC.element_to_be_clickable((By.ID, 'appointments_submit'))
+            )
+            submit_button.click()
+            logging.info("Botón de programación/reprogramación clicado correctamente.")
+            random_sleep()
+
+            # Confirmar el agendamiento si aparece la ventana de confirmación
+            self.confirmar_agendamiento()
+
+            # Actualizar el estado de la cita en la base de datos
+            self.actualizar_estado_cita(email, "Agendado")
+            logging.info(f"Cita confirmada y estado actualizado a 'Agendado' para el usuario con email: {email}")
+
+        except TimeoutException:
+            logging.error("No se pudo hacer clic en el botón de programación/reprogramación.")
+            raise
+        
+    def actualizar_estado_cita(self, email, nuevo_estado):
+        """Actualiza el estado de la cita en la base de datos."""
+        try:
+            conn = mysql.connector.connect(
+                host='database-1.c3ms4mcgg48s.us-east-1.rds.amazonaws.com',
+                user='root',
+                password='Maria123',
+                database='visa_bot_dbmx2'
+            )
+            cursor = conn.cursor()
+            cursor.execute("""
+                UPDATE user_appointments
+                SET status = %s
+                WHERE email = %s
+            """, (nuevo_estado, email))
+            conn.commit()
+            logging.info(f"Estado actualizado a '{nuevo_estado}' para el email: {email}")
+            conn.close()
+        except mysql.connector.Error as err:
+            logging.error(f"Error actualizando el estado de la base de datos: {err}")
+    def verificar_confirmacion(self):
+        random_sleep()
+        logging.info("Cita programada exitosamente.")
+
+    def cerrar(self):
+        random_sleep()
+        self.driver.quit()
+
+# Función para ejecutar el flujo de agendamiento de citas para cada usuario
+def ejecutar_flujo(user_id):
+    """Ejecuta el flujo de agendamiento de citas para usuarios específicos."""
+    try:
+        users = get_users_from_db(user_id)  # Filtrar por user_id
+        if not users:
+            logging.info(f"No se encontraron usuarios con citas pendientes para user_id: {user_id}")
+            return
+
+        for user in users:
+            try:
+                logging.info(f"Procesando usuario: {user['email']}")
+
+                # Inicializar el bot para el usuario
+                bot = VisaAppointmentBot(user['email'], user['password'])
+                bot.iniciar_sesion()
+                bot.continuar_informacion_general()
+                bot.seleccionar_opcion_programar_o_reprogramar()
+
+                # Seleccionar cita en el consulado
+                min_hora = convertir_hora(user['min_consulate_time'])
+                max_hora = convertir_hora(user['max_consulate_time'])
+                bot.seleccionar_cita(
+                    user['consulate'],
+                    user['min_consulate_date'],
+                    user['max_consulate_date'],
+                    min_hora,
+                    max_hora
+                )
+
+                # Seleccionar cita en el ASC
+                min_asc_hora = convertir_hora(user['min_asc_time'])
+                max_asc_hora = convertir_hora(user['max_asc_time'])
+                bot.seleccionar_cita_asc(
+                    user['consulate_asc'],
+                    user['min_asc_date'],
+                    user['max_asc_date'],
+                    min_asc_hora,
+                    max_asc_hora
+                )
+
+                # Confirmar la cita y verificar confirmación
+                bot.confirmar_cita(user['email'])
+                bot.verificar_confirmacion()
+
+                logging.info(f"Flujo completado exitosamente para el usuario: {user['email']}")
+
+            except Exception as e:
+                logging.error(f"Error al procesar flujo para usuario {user['email']}: {e}")
+            finally:
+                # Cerrar el navegador para este usuario
+                bot.cerrar()
+
+    except mysql.connector.Error as db_error:
+        logging.error(f"Error conectando a la base de datos: {db_error}")
+    except Exception as e:
+        logging.error(f"Error inesperado en ejecutar_flujo: {e}")
+
+
+
+# Configurar el programador APScheduler para ejecutar el flujo cada 1 minuto
+scheduler = BlockingScheduler(timezone=timezone)
+
+
+if __name__ == "__main__":
+    logging.info("Iniciando la verificación automática de citas cada 1 minutos.")
+    scheduler.start()
+
+y esta es mi base de datos:
+-- MySQL Workbench Forward Engineering
+
+SET @OLD_UNIQUE_CHECKS=@@UNIQUE_CHECKS, UNIQUE_CHECKS=0;
+SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0;
+SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION';
+
+-- -----------------------------------------------------
+-- Schema mydb
+-- -----------------------------------------------------
+-- -----------------------------------------------------
+-- Schema visa_bot_dbpe4
+-- -----------------------------------------------------
+
+-- -----------------------------------------------------
+-- Schema visa_bot_dbpe4
+-- -----------------------------------------------------
+CREATE SCHEMA IF NOT EXISTS `visa_bot_dbpe4` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci ;
+USE `visa_bot_dbpe4` ;
+
+-- -----------------------------------------------------
+-- Table `visa_bot_dbpe4`.`users`
+-- -----------------------------------------------------
+CREATE TABLE IF NOT EXISTS `visa_bot_dbpe4`.`users` (
+  `id` INT NOT NULL AUTO_INCREMENT,
+  `email` VARCHAR(255) NOT NULL,
+  `password` VARCHAR(255) NOT NULL,
+  `device_id` VARCHAR(255) NULL DEFAULT NULL,
+  `country` VARCHAR(10) NOT NULL,
+  `min_date` DATE NULL DEFAULT NULL,
+  `max_date` DATE NULL DEFAULT NULL,
+  `need_asc` TINYINT(1) NULL DEFAULT NULL,
+  `schedule_id` VARCHAR(255) NULL DEFAULT NULL,
+  `facility_id` VARCHAR(255) NULL DEFAULT NULL,
+  `asc_facility_id` VARCHAR(255) NULL DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE INDEX `email` (`email` ASC) VISIBLE)
+ENGINE = InnoDB
+AUTO_INCREMENT = 5
+DEFAULT CHARACTER SET = utf8mb4
+COLLATE = utf8mb4_0900_ai_ci;
+
+
+-- -----------------------------------------------------
+-- Table `visa_bot_dbpe4`.`user_appointments`
+-- -----------------------------------------------------
+CREATE TABLE IF NOT EXISTS `visa_bot_dbpe4`.`user_appointments` (
+  `id` INT NOT NULL AUTO_INCREMENT,
+  `telegram_user_id` BIGINT NULL DEFAULT NULL,
+  `user_id` INT NULL DEFAULT NULL,
+  `email` VARCHAR(255) NULL DEFAULT NULL,
+  `password` VARCHAR(255) NULL DEFAULT NULL,
+  `consulate` VARCHAR(255) NULL DEFAULT 'Lima',
+  `consulate_asc` VARCHAR(255) NULL DEFAULT NULL,
+  `min_consulate_date` DATE NULL DEFAULT NULL,
+  `max_consulate_date` DATE NULL DEFAULT NULL,
+  `min_consulate_time` TIME NULL DEFAULT '08:00:00',
+  `max_consulate_time` TIME NULL DEFAULT '17:30:00',
+  `min_asc_date` DATE NULL DEFAULT NULL,
+  `max_asc_date` DATE NULL DEFAULT NULL,
+  `min_asc_time` TIME NULL DEFAULT NULL,
+  `max_asc_time` TIME NULL DEFAULT NULL,
+  `date_created` TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+  `status` VARCHAR(255) NULL DEFAULT 'pending',
+  PRIMARY KEY (`id`),
+  UNIQUE INDEX `email` (`email` ASC) VISIBLE,
+  INDEX `telegram_user_id` (`telegram_user_id` ASC) VISIBLE,
+  INDEX `fk_user_appointments_user_id` (`user_id` ASC) VISIBLE,
+  CONSTRAINT `fk_user_appointments_user_id`
+    FOREIGN KEY (`user_id`)
+    REFERENCES `visa_bot_dbpe4`.`users` (`id`)
+    ON DELETE SET NULL
+    ON UPDATE CASCADE)
+ENGINE = InnoDB
+AUTO_INCREMENT = 38
+DEFAULT CHARACTER SET = utf8mb4
+COLLATE = utf8mb4_0900_ai_ci;
+
+
+SET SQL_MODE=@OLD_SQL_MODE;
+SET FOREIGN_KEY_CHECKS=@OLD_FOREIGN_KEY_CHECKS;
+SET UNIQUE_CHECKS=@OLD_UNIQUE_CHECKS;
+
+
+
+al iniciar sesion puede haber casos en que un solo  correo tenga varios perfiles con usuarios para agendamiento cada uno de los usuarios va realizar agendamiento de citas este es mi elemento donde se encuentra:
+<div class="medium-12 column">
+<div class="application attend_appointment card success">
+<div class="row">
+<div class="medium-6 columns">
+<h4 class="status">
+<small>Estado actual</small>
+<br>
+Cita Asistir
+
+<br>
+</h4>
+</div>
+<div class="medium-6 columns text-right">
+<ul class="dropdown menu align-right actions" data-dropdown-menu="j94z9x-dropdown-menu" role="menubar">
+<li role="menuitem"><a class="button primary small" href="/es-mx/niv/schedule/61719295/continue_actions">Continuar</a></li>
+</ul>
+</div>
+</div>
+<div class="card">
+<p class="consular-appt">
+<strong>Cita Consular<span>:</span></strong>
+14 agosto, 2025, 10:00 Mexico City Hora Local at Mexico City
+ —
+<a href="/es-mx/niv/schedule/61719295/addresses/consulate"><span class="fas fa-map-marker-alt"></span>
+Cómo llegar
+</a></p>
+<p class="asc-appt">
+<strong>Cita CAS<span>:</span></strong>
+13 agosto, 2025, 15:20 MEXICO CITY Hora Local at Mexico City ASC
+ —
+<a href="/es-mx/niv/schedule/61719295/addresses/asc"><span class="fas fa-map-marker-alt"></span>
+Cómo llegar
+</a></p>
+<p class="delivery">
+<strong>
+Ubicación de entrega de documentos
+</strong>
+BOCA DEL RIO
+ –
+Ruiz Cortines 3510 0, Veracruz, VERACRUZ Fracc Costa de oro 94299, MX
+ —
+<a href="/es-mx/niv/schedule/61719295/addresses/delivery"><span class="far fa-map"></span>
+Ver mapa
+</a></p>
+</div>
+<table class="medium-12 columns">
+<thead>
+<tr>
+<th>Nombre del Solicitante</th>
+<th>Pasaporte</th>
+<th class="show-for-medium">DS-160</th>
+<th class="show-for-medium">Tipo de Visa</th>
+<th class="show-for-medium">Estado</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>JOSE ARNULFO SILVA MARQUEZ</td>
+<td>N11640409</td>
+<td class="show-for-medium">AA00DSJ9KJ</td>
+<td class="show-for-medium">B1/B2 Negocios y turismo (visitante temporal)</td>
+<td class="show-for-medium"><div><a target="_blank" href="https://ceac.state.gov/CEACStatTracker/Status.aspx">Verificar el estado de DS-160</a></div></td>
+<td>
+<ul class="dropdown menu align-right" data-click-open="true" data-disable-hover="true" data-dropdown-menu="7puhk5-dropdown-menu" role="menubar">
+<li role="menuitem" class="is-dropdown-submenu-parent opens-left" aria-haspopup="true" aria-label="
+
+">
+<a>
+<span class="fas fa-cog fa-lg has-tip tip-top" title="Applicant Actions"></span>
+</a>
+<ul class="menu has-icons submenu is-dropdown-submenu first-sub vertical" data-submenu="" role="menubar">
+<li role="menuitem" class="is-submenu-item is-dropdown-submenu-item">
+<a href="/es-mx/niv/schedule/61719295/applicants/73166809"><span class="fas fa-info-circle fa-fw">&nbsp;</span>
+Detalles 
+</a></li>
+<li role="menuitem" class="is-submenu-item is-dropdown-submenu-item">
+<a href="/es-mx/niv/schedule/61719295/applicants/73166809/edit"><span class="fas fa-pencil fa-fw">&nbsp;</span>
+Editar
+</a></li>
+<li class="divider is-submenu-item is-dropdown-submenu-item" role="menuitem"></li>
+<li role="menuitem" class="is-submenu-item is-dropdown-submenu-item">
+<a data-method="delete" data-confirm="{&quot;modal_class&quot;:&quot;small&quot;,&quot;title&quot;:&quot;JOSE ARNULFO SILVA MARQUEZ será eliminado de la cita.\u003cbr /\u003eLa tarifa de visa 7595983769-101191751 se ha asignado a JOSE ARNULFO SILVA MARQUEZ y no puede ser utilizada por otro solicitante. JOSE ARNULFO SILVA MARQUEZ puede usar esta tarifa dentro de los 365 días de su compra original.&quot;,&quot;ok&quot;:&quot;Confirmar&quot;,&quot;cancel&quot;:&quot;Cancelar&quot;}" href="/es-mx/niv/schedule/61719295/applicants/73166809"><span class="fas fa-user-times fa-fw">&nbsp;</span>
+Eliminar
+</a></li>
+</ul>
+</li>
+</ul>
+</td>
+</tr>
+<tr>
+<td>MONICA JUDITH VERGARA SOLANA</td>
+<td>N11640661</td>
+<td class="show-for-medium">AA00DSJD2Z</td>
+<td class="show-for-medium">B1/B2 Negocios y turismo (visitante temporal)</td>
+<td class="show-for-medium"><div><a target="_blank" href="https://ceac.state.gov/CEACStatTracker/Status.aspx">Verificar el estado de DS-160</a></div></td>
+<td>
+<ul class="dropdown menu align-right" data-click-open="true" data-disable-hover="true" data-dropdown-menu="9a4xtc-dropdown-menu" role="menubar">
+<li role="menuitem" class="is-dropdown-submenu-parent opens-left" aria-haspopup="true" aria-label="
+
+">
+<a>
+<span class="fas fa-cog fa-lg has-tip tip-top" title="Applicant Actions"></span>
+</a>
+<ul class="menu has-icons submenu is-dropdown-submenu first-sub vertical" data-submenu="" role="menubar">
+<li role="menuitem" class="is-submenu-item is-dropdown-submenu-item">
+<a href="/es-mx/niv/schedule/61719295/applicants/73167512"><span class="fas fa-info-circle fa-fw">&nbsp;</span>
+Detalles 
+</a></li>
+<li role="menuitem" class="is-submenu-item is-dropdown-submenu-item">
+<a href="/es-mx/niv/schedule/61719295/applicants/73167512/edit"><span class="fas fa-pencil fa-fw">&nbsp;</span>
+Editar
+</a></li>
+<li class="divider is-submenu-item is-dropdown-submenu-item" role="menuitem"></li>
+<li role="menuitem" class="is-submenu-item is-dropdown-submenu-item">
+<a data-method="delete" data-confirm="{&quot;modal_class&quot;:&quot;small&quot;,&quot;title&quot;:&quot;MONICA JUDITH VERGARA SOLANA será eliminado de la cita.\u003cbr /\u003eLa tarifa de visa 7595983769-101191752 se ha asignado a MONICA JUDITH VERGARA SOLANA y no puede ser utilizada por otro solicitante. MONICA JUDITH VERGARA SOLANA puede usar esta tarifa dentro de los 365 días de su compra original.&quot;,&quot;ok&quot;:&quot;Confirmar&quot;,&quot;cancel&quot;:&quot;Cancelar&quot;}" href="/es-mx/niv/schedule/61719295/applicants/73167512"><span class="fas fa-user-times fa-fw">&nbsp;</span>
+Eliminar
+</a></li>
+</ul>
+</li>
+</ul>
+</td>
+</tr>
+</tbody>
+</table>
+<div class="row">
+<div class="medium-12 columns text-right">
+Número de identificación de cuenta IVR: 
+<strong>98323345</strong>
+</div>
+</div>
+</div>
+
+<div class="application attend_appointment card success">
+<div class="row">
+<div class="medium-6 columns">
+<h4 class="status">
+<small>Estado actual</small>
+<br>
+Cita Asistir
+
+<br>
+</h4>
+</div>
+<div class="medium-6 columns text-right">
+<ul class="dropdown menu align-right actions" data-dropdown-menu="86us25-dropdown-menu" role="menubar">
+<li role="menuitem"><a class="button primary small" href="/es-mx/niv/schedule/62403798/continue_actions">Continuar</a></li>
+</ul>
+</div>
+</div>
+<div class="card">
+<p class="consular-appt">
+<strong>Cita Consular<span>:</span></strong>
+ 5 junio, 2025, 09:15 Matamoros Hora Local at Matamoros
+ —
+<a href="/es-mx/niv/schedule/62403798/addresses/consulate"><span class="fas fa-map-marker-alt"></span>
+Cómo llegar
+</a></p>
+<p class="asc-appt">
+<strong>Cita CAS<span>:</span></strong>
+ 4 junio, 2025, 13:00 Matamoros Hora Local at Matamoros ASC
+ —
+<a href="/es-mx/niv/schedule/62403798/addresses/asc"><span class="fas fa-map-marker-alt"></span>
+Cómo llegar
+</a></p>
+<p class="delivery">
+<strong>
+Ubicación de entrega de documentos
+</strong>
+VER - REFORMA
+ –
+Heroes de puebla 684 Local C, Veracruz, VERACRUZ Ignacio Zaragoza  91910, MX
+ —
+<a href="/es-mx/niv/schedule/62403798/addresses/delivery"><span class="far fa-map"></span>
+Ver mapa
+</a></p>
+</div>
+<table class="medium-12 columns">
+<thead>
+<tr>
+<th>Nombre del Solicitante</th>
+<th>Pasaporte</th>
+<th class="show-for-medium">DS-160</th>
+<th class="show-for-medium">Tipo de Visa</th>
+<th class="show-for-medium">Estado</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>ALVARO RIVERO OLOARTE</td>
+<td>N16047092</td>
+<td class="show-for-medium">AA00DTFEOT</td>
+<td class="show-for-medium">B1/B2 Negocios y turismo (visitante temporal)</td>
+<td class="show-for-medium"><div><a target="_blank" href="https://ceac.state.gov/CEACStatTracker/Status.aspx">Verificar el estado de DS-160</a></div></td>
+<td>
+<ul class="dropdown menu align-right" data-click-open="true" data-disable-hover="true" data-dropdown-menu="0psy7t-dropdown-menu" role="menubar">
+<li role="menuitem" class="is-dropdown-submenu-parent opens-left" aria-haspopup="true" aria-label="
+
+">
+<a>
+<span class="fas fa-cog fa-lg has-tip tip-top" title="Applicant Actions"></span>
+</a>
+<ul class="menu has-icons submenu is-dropdown-submenu first-sub vertical" data-submenu="" role="menubar">
+<li role="menuitem" class="is-submenu-item is-dropdown-submenu-item">
+<a href="/es-mx/niv/schedule/62403798/applicants/73873418"><span class="fas fa-info-circle fa-fw">&nbsp;</span>
+Detalles 
+</a></li>
+<li role="menuitem" class="is-submenu-item is-dropdown-submenu-item">
+<a href="/es-mx/niv/schedule/62403798/applicants/73873418/edit"><span class="fas fa-pencil fa-fw">&nbsp;</span>
+Editar
+</a></li>
+<li class="divider is-submenu-item is-dropdown-submenu-item" role="menuitem"></li>
+<li role="menuitem" class="is-submenu-item is-dropdown-submenu-item">
+<a data-method="delete" data-confirm="{&quot;modal_class&quot;:&quot;small&quot;,&quot;title&quot;:&quot;ALVARO RIVERO OLOARTE será eliminado de la cita.\u003cbr /\u003eLa tarifa de visa 9354742954-101964542 se ha asignado a ALVARO RIVERO OLOARTE y no puede ser utilizada por otro solicitante. ALVARO RIVERO OLOARTE puede usar esta tarifa dentro de los 365 días de su compra original.&quot;,&quot;ok&quot;:&quot;Confirmar&quot;,&quot;cancel&quot;:&quot;Cancelar&quot;}" href="/es-mx/niv/schedule/62403798/applicants/73873418"><span class="fas fa-user-times fa-fw">&nbsp;</span>
+Eliminar
+</a></li>
+</ul>
+</li>
+</ul>
+</td>
+</tr>
+<tr>
+<td>MARCELA GALAVIZ GONZALEZ</td>
+<td>N16047077</td>
+<td class="show-for-medium">AA00DTFF73</td>
+<td class="show-for-medium">B1/B2 Negocios y turismo (visitante temporal)</td>
+<td class="show-for-medium"><div><a target="_blank" href="https://ceac.state.gov/CEACStatTracker/Status.aspx">Verificar el estado de DS-160</a></div></td>
+<td>
+<ul class="dropdown menu align-right" data-click-open="true" data-disable-hover="true" data-dropdown-menu="1k5e47-dropdown-menu" role="menubar">
+<li role="menuitem" class="is-dropdown-submenu-parent opens-left" aria-haspopup="true" aria-label="
+
+">
+<a>
+<span class="fas fa-cog fa-lg has-tip tip-top" title="Applicant Actions"></span>
+</a>
+<ul class="menu has-icons submenu is-dropdown-submenu first-sub vertical" data-submenu="" role="menubar">
+<li role="menuitem" class="is-submenu-item is-dropdown-submenu-item">
+<a href="/es-mx/niv/schedule/62403798/applicants/73873469"><span class="fas fa-info-circle fa-fw">&nbsp;</span>
+Detalles 
+</a></li>
+<li role="menuitem" class="is-submenu-item is-dropdown-submenu-item">
+<a href="/es-mx/niv/schedule/62403798/applicants/73873469/edit"><span class="fas fa-pencil fa-fw">&nbsp;</span>
+Editar
+</a></li>
+<li class="divider is-submenu-item is-dropdown-submenu-item" role="menuitem"></li>
+<li role="menuitem" class="is-submenu-item is-dropdown-submenu-item">
+<a data-method="delete" data-confirm="{&quot;modal_class&quot;:&quot;small&quot;,&quot;title&quot;:&quot;MARCELA GALAVIZ GONZALEZ será eliminado de la cita.\u003cbr /\u003eLa tarifa de visa 9354742954-101964543 se ha asignado a MARCELA GALAVIZ GONZALEZ y no puede ser utilizada por otro solicitante. MARCELA GALAVIZ GONZALEZ puede usar esta tarifa dentro de los 365 días de su compra original.&quot;,&quot;ok&quot;:&quot;Confirmar&quot;,&quot;cancel&quot;:&quot;Cancelar&quot;}" href="/es-mx/niv/schedule/62403798/applicants/73873469"><span class="fas fa-user-times fa-fw">&nbsp;</span>
+Eliminar
+</a></li>
+</ul>
+</li>
+</ul>
+</td>
+</tr>
+</tbody>
+</table>
+<div class="row">
+<div class="medium-12 columns text-right">
+Número de identificación de cuenta IVR: 
+<strong>90541547</strong>
+</div>
+</div>
+</div>
+
+<div class="application attend_appointment card success">
+<div class="row">
+<div class="medium-6 columns">
+<h4 class="status">
+<small>Estado actual</small>
+<br>
+Cita Asistir
+
+<br>
+</h4>
+</div>
+<div class="medium-6 columns text-right">
+<ul class="dropdown menu align-right actions" data-dropdown-menu="spf4j5-dropdown-menu" role="menubar">
+<li role="menuitem"><a class="button primary small" href="/es-mx/niv/schedule/61719519/continue_actions">Continuar</a></li>
+</ul>
+</div>
+</div>
+<div class="card">
+<p class="consular-appt">
+<strong>Cita Consular<span>:</span></strong>
+26 febrero, 2025, 10:45 Mexico City Hora Local at Mexico City
+ —
+<a href="/es-mx/niv/schedule/61719519/addresses/consulate"><span class="fas fa-map-marker-alt"></span>
+Cómo llegar
+</a></p>
+<p class="asc-appt">
+<strong>Cita CAS<span>:</span></strong>
+25 febrero, 2025, 11:20 MEXICO CITY Hora Local at Mexico City ASC
+ —
+<a href="/es-mx/niv/schedule/61719519/addresses/asc"><span class="fas fa-map-marker-alt"></span>
+Cómo llegar
+</a></p>
+<p class="delivery">
+<strong>
+Ubicación de entrega de documentos
+</strong>
+ZONA DORADA
+ –
+Av Camaron Sabalo 310 Local 3, Mazatlan, SINALOA Zona Dorada 82110, MX
+ —
+<a href="/es-mx/niv/schedule/61719519/addresses/delivery"><span class="far fa-map"></span>
+Ver mapa
+</a></p>
+</div>
+<table class="medium-12 columns">
+<thead>
+<tr>
+<th>Nombre del Solicitante</th>
+<th>Pasaporte</th>
+<th class="show-for-medium">DS-160</th>
+<th class="show-for-medium">Tipo de Visa</th>
+<th class="show-for-medium">Estado</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>JESUS ANTHONY PALACIOS ANDRADE</td>
+<td>N03532781</td>
+<td class="show-for-medium">AA00DSJAU3</td>
+<td class="show-for-medium">B1/B2 Negocios y turismo (visitante temporal)</td>
+<td class="show-for-medium"><div><a target="_blank" href="https://ceac.state.gov/CEACStatTracker/Status.aspx">Verificar el estado de DS-160</a></div></td>
+<td>
+<ul class="dropdown menu align-right" data-click-open="true" data-disable-hover="true" data-dropdown-menu="g55emj-dropdown-menu" role="menubar">
+<li role="menuitem" class="is-dropdown-submenu-parent opens-left" aria-haspopup="true" aria-label="
+
+">
+<a>
+<span class="fas fa-cog fa-lg has-tip tip-top" title="Applicant Actions"></span>
+</a>
+<ul class="menu has-icons submenu is-dropdown-submenu first-sub vertical" data-submenu="" role="menubar">
+<li role="menuitem" class="is-submenu-item is-dropdown-submenu-item">
+<a href="/es-mx/niv/schedule/61719519/applicants/73167054"><span class="fas fa-info-circle fa-fw">&nbsp;</span>
+Detalles 
+</a></li>
+<li role="menuitem" class="is-submenu-item is-dropdown-submenu-item">
+<a href="/es-mx/niv/schedule/61719519/applicants/73167054/edit"><span class="fas fa-pencil fa-fw">&nbsp;</span>
+Editar
+</a></li>
+<li class="divider is-submenu-item is-dropdown-submenu-item" role="menuitem"></li>
+<li role="menuitem" class="is-submenu-item is-dropdown-submenu-item">
+<a data-method="delete" data-confirm="{&quot;modal_class&quot;:&quot;small&quot;,&quot;title&quot;:&quot;JESUS ANTHONY PALACIOS ANDRADE será eliminado de la cita.\u003cbr /\u003eLa tarifa de visa 7191168005-101191369 se ha asignado a JESUS ANTHONY PALACIOS ANDRADE y no puede ser utilizada por otro solicitante. JESUS ANTHONY PALACIOS ANDRADE puede usar esta tarifa dentro de los 365 días de su compra original.&quot;,&quot;ok&quot;:&quot;Confirmar&quot;,&quot;cancel&quot;:&quot;Cancelar&quot;}" href="/es-mx/niv/schedule/61719519/applicants/73167054"><span class="fas fa-user-times fa-fw">&nbsp;</span>
+Eliminar
+</a></li>
+</ul>
+</li>
+</ul>
+</td>
+</tr>
+<tr>
+<td>BRENDA KARELY SOLIS BRITO</td>
+<td>N03532780</td>
+<td class="show-for-medium">AA00DSJC3V</td>
+<td class="show-for-medium">B1/B2 Negocios y turismo (visitante temporal)</td>
+<td class="show-for-medium"><div><a target="_blank" href="https://ceac.state.gov/CEACStatTracker/Status.aspx">Verificar el estado de DS-160</a></div></td>
+<td>
+<ul class="dropdown menu align-right" data-click-open="true" data-disable-hover="true" data-dropdown-menu="gfekty-dropdown-menu" role="menubar">
+<li role="menuitem" class="is-dropdown-submenu-parent opens-left" aria-haspopup="true" aria-label="
+
+">
+<a>
+<span class="fas fa-cog fa-lg has-tip tip-top" title="Applicant Actions"></span>
+</a>
+<ul class="menu has-icons submenu is-dropdown-submenu first-sub vertical" data-submenu="" role="menubar">
+<li role="menuitem" class="is-submenu-item is-dropdown-submenu-item">
+<a href="/es-mx/niv/schedule/61719519/applicants/73167286"><span class="fas fa-info-circle fa-fw">&nbsp;</span>
+Detalles 
+</a></li>
+<li role="menuitem" class="is-submenu-item is-dropdown-submenu-item">
+<a href="/es-mx/niv/schedule/61719519/applicants/73167286/edit"><span class="fas fa-pencil fa-fw">&nbsp;</span>
+Editar
+</a></li>
+<li class="divider is-submenu-item is-dropdown-submenu-item" role="menuitem"></li>
+<li role="menuitem" class="is-submenu-item is-dropdown-submenu-item">
+<a data-method="delete" data-confirm="{&quot;modal_class&quot;:&quot;small&quot;,&quot;title&quot;:&quot;BRENDA KARELY SOLIS BRITO será eliminado de la cita.\u003cbr /\u003eLa tarifa de visa 7191168005-101191370 se ha asignado a BRENDA KARELY SOLIS BRITO y no puede ser utilizada por otro solicitante. BRENDA KARELY SOLIS BRITO puede usar esta tarifa dentro de los 365 días de su compra original.&quot;,&quot;ok&quot;:&quot;Confirmar&quot;,&quot;cancel&quot;:&quot;Cancelar&quot;}" href="/es-mx/niv/schedule/61719519/applicants/73167286"><span class="fas fa-user-times fa-fw">&nbsp;</span>
+Eliminar
+</a></li>
+</ul>
+</li>
+</ul>
+</td>
+</tr>
+</tbody>
+</table>
+<div class="row">
+<div class="medium-12 columns text-right">
+Número de identificación de cuenta IVR: 
+<strong>74069303</strong>
+</div>
+</div>
+</div>
+
+<div class="application appointment card secondary">
+<div class="row">
+<div class="medium-6 columns">
+<h4 class="status">
+<small>Estado actual</small>
+<br>
+Appointment
+
+<br>
+</h4>
+</div>
+<div class="medium-6 columns text-right">
+<ul class="dropdown menu align-right actions" data-dropdown-menu="yxvph8-dropdown-menu" role="menubar">
+<li role="menuitem"><a class="button primary small" href="/es-mx/niv/schedule/61736144/continue_actions">Continuar</a></li>
+</ul>
+</div>
+</div>
+<div class="card">
+<p class="asc-appt">
+<strong>Cita CAS<span>:</span></strong>
+17 diciembre, 2024, 10:00 MEXICO CITY Hora Local at Mexico City ASC
+ —
+<a href="/es-mx/niv/schedule/61736144/addresses/asc"><span class="fas fa-map-marker-alt"></span>
+Cómo llegar
+</a></p>
+<p class="delivery">
+<strong>
+Ubicación de entrega de documentos
+</strong>
+BOCA DEL RIO
+ –
+Ruiz Cortines 3510 0, Veracruz, VERACRUZ Fracc Costa de oro 94299, MX
+ —
+<a href="/es-mx/niv/schedule/61736144/addresses/delivery"><span class="far fa-map"></span>
+Ver mapa
+</a></p>
+</div>
+<table class="medium-12 columns">
+<thead>
+<tr>
+<th>Nombre del Solicitante</th>
+<th>Pasaporte</th>
+<th class="show-for-medium">DS-160</th>
+<th class="show-for-medium">Tipo de Visa</th>
+<th class="show-for-medium">Estado</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>JOSE ALEJANDRO CARRION ALVAREZ</td>
+<td>G22059852</td>
+<td class="show-for-medium">AA00E34LFJ</td>
+<td class="show-for-medium">B1/B2 Negocios y turismo (visitante temporal)</td>
+<td class="show-for-medium"><div><a target="_blank" href="https://ceac.state.gov/CEACStatTracker/Status.aspx">Verificar el estado de DS-160</a></div></td>
+<td>
+<ul class="dropdown menu align-right" data-click-open="true" data-disable-hover="true" data-dropdown-menu="551h0e-dropdown-menu" role="menubar">
+<li role="menuitem" class="is-dropdown-submenu-parent opens-left" aria-haspopup="true" aria-label="
+
+">
+<a>
+<span class="fas fa-cog fa-lg has-tip tip-top" title="Applicant Actions"></span>
+</a>
+<ul class="menu has-icons submenu is-dropdown-submenu first-sub vertical" data-submenu="" role="menubar">
+<li role="menuitem" class="is-submenu-item is-dropdown-submenu-item">
+<a href="/es-mx/niv/schedule/61736144/applicants/73187884"><span class="fas fa-info-circle fa-fw">&nbsp;</span>
+Detalles 
+</a></li>
+<li role="menuitem" class="is-submenu-item is-dropdown-submenu-item">
+<a href="/es-mx/niv/schedule/61736144/applicants/73187884/edit"><span class="fas fa-pencil fa-fw">&nbsp;</span>
+Editar
+</a></li>
+</ul>
+</li>
+</ul>
+</td>
+</tr>
+<tr>
+<td>ROSA ELENA CHAVEZ ROMERO</td>
+<td>N08947896</td>
+<td class="show-for-medium">AA00E34WNP</td>
+<td class="show-for-medium">B1/B2 Negocios y turismo (visitante temporal)</td>
+<td class="show-for-medium"><div><div><span>Número de envío de servicio de correo: </span><span><a target="_blank" href="https://mydhl.express.dhl/us/en/tracking.html#/results?id=6106814943">6106814943</a></span></div></div></td>
+<td>
+<ul class="dropdown menu align-right" data-click-open="true" data-disable-hover="true" data-dropdown-menu="099z4t-dropdown-menu" role="menubar">
+<li role="menuitem" class="is-dropdown-submenu-parent opens-left" aria-haspopup="true" aria-label="
+
+">
+<a>
+<span class="fas fa-cog fa-lg has-tip tip-top" title="Applicant Actions"></span>
+</a>
+<ul class="menu has-icons submenu is-dropdown-submenu first-sub vertical" data-submenu="" role="menubar">
+<li role="menuitem" class="is-submenu-item is-dropdown-submenu-item">
+<a href="/es-mx/niv/schedule/61736144/applicants/73188074"><span class="fas fa-info-circle fa-fw">&nbsp;</span>
+Detalles 
+</a></li>
+<li role="menuitem" class="is-submenu-item is-dropdown-submenu-item">
+<a href="/es-mx/niv/schedule/61736144/applicants/73188074/edit"><span class="fas fa-pencil fa-fw">&nbsp;</span>
+Editar
+</a></li>
+</ul>
+</li>
+</ul>
+</td>
+</tr>
+</tbody>
+</table>
+<div class="row">
+<div class="medium-12 columns text-right">
+Número de identificación de cuenta IVR: 
+<strong>69420783</strong>
+</div>
+</div>
+</div>
+
+<div class="application appointment card secondary">
+<div class="row">
+<div class="medium-6 columns">
+<h4 class="status">
+<small>Estado actual</small>
+<br>
+Appointment
+
+<br>
+</h4>
+</div>
+<div class="medium-6 columns text-right">
+<ul class="dropdown menu align-right actions" data-dropdown-menu="skks35-dropdown-menu" role="menubar">
+<li role="menuitem"><a class="button primary small" href="/es-mx/niv/schedule/62975329/continue_actions">Continuar</a></li>
+</ul>
+</div>
+</div>
+<div class="card">
+<p class="asc-appt">
+<strong>Cita CAS<span>:</span></strong>
+ 6 enero, 2025, 14:30 MEXICO CITY Hora Local at Mexico City ASC
+ —
+<a href="/es-mx/niv/schedule/62975329/addresses/asc"><span class="fas fa-map-marker-alt"></span>
+Cómo llegar
+</a></p>
+<p class="delivery">
+<strong>
+Ubicación de entrega de documentos
+</strong>
+CAS Ciudad de Mexico
+ –
+Hamburgo # 213, PB Anexo Col. Juárez, Del., MEXICO CITY, CDMX - Mexico City Col. Juarez 06600, MX
+ —
+<a href="/es-mx/niv/schedule/62975329/addresses/delivery"><span class="far fa-map"></span>
+Ver mapa
+</a></p>
+</div>
+<table class="medium-12 columns">
+<thead>
+<tr>
+<th>Nombre del Solicitante</th>
+<th>Pasaporte</th>
+<th class="show-for-medium">DS-160</th>
+<th class="show-for-medium">Tipo de Visa</th>
+<th class="show-for-medium">Estado</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>AVRIL ROMINA MENDOZA HERNANDEZ</td>
+<td>N15662267</td>
+<td class="show-for-medium">AA00DUMWOL</td>
+<td class="show-for-medium">B1/B2 Negocios y turismo (visitante temporal)</td>
+<td class="show-for-medium"><div><div><div>MEX-NIV-D-1-01-BCC-31-DIC-24-36676387</div><div><i>Recogido</i></div></div><div><div>MEX-NIV-C-3-02-BCC-27-NOV-24-36027956</div><div><i>Recogido</i></div></div></div></td>
+<td>
+<ul class="dropdown menu align-right" data-click-open="true" data-disable-hover="true" data-dropdown-menu="184t9h-dropdown-menu" role="menubar">
+<li role="menuitem" class="is-dropdown-submenu-parent opens-left" aria-haspopup="true" aria-label="
+
+">
+<a>
+<span class="fas fa-cog fa-lg has-tip tip-top" title="Applicant Actions"></span>
+</a>
+<ul class="menu has-icons submenu is-dropdown-submenu first-sub vertical" data-submenu="" role="menubar">
+<li role="menuitem" class="is-submenu-item is-dropdown-submenu-item">
+<a href="/es-mx/niv/schedule/62975329/applicants/74225769"><span class="fas fa-info-circle fa-fw">&nbsp;</span>
+Detalles 
+</a></li>
+<li role="menuitem" class="is-submenu-item is-dropdown-submenu-item">
+<a href="/es-mx/niv/schedule/62975329/applicants/74225769/edit"><span class="fas fa-pencil fa-fw">&nbsp;</span>
+Editar
+</a></li>
+</ul>
+</li>
+</ul>
+</td>
+</tr>
+</tbody>
+</table>
+<div class="row">
+<div class="medium-12 columns text-right">
+Número de identificación de cuenta IVR: 
+<strong>28350327</strong>
+</div>
+</div>
+</div>
+
+<div class="alert application card ready_to_schedule">
+<div class="row">
+<div class="medium-6 columns">
+<h4 class="status">
+<small>Estado actual</small>
+<br>
+Programe la cita
+
+<br>
+</h4>
+</div>
+<div class="medium-6 columns text-right">
+<ul class="dropdown menu align-right actions" data-dropdown-menu="g2v1a0-dropdown-menu" role="menubar">
+<li role="menuitem"><a class="button primary small" href="/es-mx/niv/schedule/62349977/continue_actions">Continuar</a></li>
+</ul>
+</div>
+</div>
+<div class="card">
+<p class="delivery">
+<strong>
+Ubicación de entrega de documentos
+</strong>
+BOCA DEL RIO
+ –
+Ruiz Cortines 3510 0, Veracruz, VERACRUZ Fracc Costa de oro 94299, MX
+ —
+<a href="/es-mx/niv/schedule/62349977/addresses/delivery"><span class="far fa-map"></span>
+Ver mapa
+</a></p>
+</div>
+<table class="medium-12 columns">
+<thead>
+<tr>
+<th>Nombre del Solicitante</th>
+<th>Pasaporte</th>
+<th class="show-for-medium">DS-160</th>
+<th class="show-for-medium">Tipo de Visa</th>
+<th></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>LUIS FIGUEROA Y VAZQUEZ</td>
+<td>N11937245</td>
+<td class="show-for-medium">AA00DT64PL</td>
+<td class="show-for-medium">B1/B2 Negocios y turismo (visitante temporal)</td>
+<td>
+<ul class="dropdown menu align-right" data-click-open="true" data-disable-hover="true" data-dropdown-menu="g349ir-dropdown-menu" role="menubar">
+<li role="menuitem" class="is-dropdown-submenu-parent opens-left" aria-haspopup="true" aria-label="
+
+">
+<a>
+<span class="fas fa-cog fa-lg has-tip tip-top" title="Applicant Actions"></span>
+</a>
+<ul class="menu has-icons submenu is-dropdown-submenu first-sub vertical" data-submenu="" role="menubar">
+<li role="menuitem" class="is-submenu-item is-dropdown-submenu-item">
+<a href="/es-mx/niv/schedule/62349977/applicants/73813377"><span class="fas fa-info-circle fa-fw">&nbsp;</span>
+Detalles 
+</a></li>
+<li role="menuitem" class="is-submenu-item is-dropdown-submenu-item">
+<a href="/es-mx/niv/schedule/62349977/applicants/73813377/edit"><span class="fas fa-pencil fa-fw">&nbsp;</span>
+Editar
+</a></li>
+</ul>
+</li>
+</ul>
+</td>
+</tr>
+</tbody>
+</table>
+<div class="row">
+<div class="medium-12 columns text-right">
+Número de identificación de cuenta IVR: 
+<strong>73087197</strong>
+</div>
+</div>
+</div>
+
+<div class="application attend_appointment card success">
+<div class="row">
+<div class="medium-6 columns">
+<h4 class="status">
+<small>Estado actual</small>
+<br>
+Cita Asistir
+
+<br>
+</h4>
+</div>
+<div class="medium-6 columns text-right">
+<ul class="dropdown menu align-right actions" data-dropdown-menu="zlyj9v-dropdown-menu" role="menubar">
+<li role="menuitem"><a class="button primary small" href="/es-mx/niv/schedule/62350498/continue_actions">Continuar</a></li>
+</ul>
+</div>
+</div>
+<div class="card">
+<p class="consular-appt">
+<strong>Cita Consular<span>:</span></strong>
+15 abril, 2025, 10:30 Mérida Hora Local at Merida
+ —
+<a href="/es-mx/niv/schedule/62350498/addresses/consulate"><span class="fas fa-map-marker-alt"></span>
+Cómo llegar
+</a></p>
+<p class="asc-appt">
+<strong>Cita CAS<span>:</span></strong>
+14 abril, 2025, 13:00 Merida Hora Local at Merida ASC
+ —
+<a href="/es-mx/niv/schedule/62350498/addresses/asc"><span class="fas fa-map-marker-alt"></span>
+Cómo llegar
+</a></p>
+<p class="delivery">
+<strong>
+Ubicación de entrega de documentos
+</strong>
+BOCA DEL RIO
+ –
+Ruiz Cortines 3510 0, Veracruz, VERACRUZ Fracc Costa de oro 94299, MX
+ —
+<a href="/es-mx/niv/schedule/62350498/addresses/delivery"><span class="far fa-map"></span>
+Ver mapa
+</a></p>
+</div>
+<table class="medium-12 columns">
+<thead>
+<tr>
+<th>Nombre del Solicitante</th>
+<th>Pasaporte</th>
+<th class="show-for-medium">DS-160</th>
+<th class="show-for-medium">Tipo de Visa</th>
+<th class="show-for-medium">Estado</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>NELLY PASTRANA CASTRO</td>
+<td>N15904158</td>
+<td class="show-for-medium">AA00DT679T</td>
+<td class="show-for-medium">B1/B2 Negocios y turismo (visitante temporal)</td>
+<td class="show-for-medium"><div><a target="_blank" href="https://ceac.state.gov/CEACStatTracker/Status.aspx">Verificar el estado de DS-160</a></div></td>
+<td>
+<ul class="dropdown menu align-right" data-click-open="true" data-disable-hover="true" data-dropdown-menu="csygrd-dropdown-menu" role="menubar">
+<li role="menuitem" class="is-dropdown-submenu-parent opens-left" aria-haspopup="true" aria-label="
+
+">
+<a>
+<span class="fas fa-cog fa-lg has-tip tip-top" title="Applicant Actions"></span>
+</a>
+<ul class="menu has-icons submenu is-dropdown-submenu first-sub vertical" data-submenu="" role="menubar">
+<li role="menuitem" class="is-submenu-item is-dropdown-submenu-item">
+<a href="/es-mx/niv/schedule/62350498/applicants/73814123"><span class="fas fa-info-circle fa-fw">&nbsp;</span>
+Detalles 
+</a></li>
+<li role="menuitem" class="is-submenu-item is-dropdown-submenu-item">
+<a href="/es-mx/niv/schedule/62350498/applicants/73814123/edit"><span class="fas fa-pencil fa-fw">&nbsp;</span>
+Editar
+</a></li>
+</ul>
+</li>
+</ul>
+</td>
+</tr>
+</tbody>
+</table>
+<div class="row">
+<div class="medium-12 columns text-right">
+Número de identificación de cuenta IVR: 
+<strong>70863454</strong>
+</div>
+</div>
+</div>
+
+<div class="application attend_appointment card success">
+<div class="row">
+<div class="medium-6 columns">
+<h4 class="status">
+<small>Estado actual</small>
+<br>
+Cita Asistir
+
+<br>
+</h4>
+</div>
+<div class="medium-6 columns text-right">
+<ul class="dropdown menu align-right actions" data-dropdown-menu="tkcih7-dropdown-menu" role="menubar">
+<li role="menuitem"><a class="button primary small" href="/es-mx/niv/schedule/62763532/continue_actions">Continuar</a></li>
+</ul>
+</div>
+</div>
+<div class="card">
+<p class="consular-appt">
+<strong>Cita Consular<span>:</span></strong>
+12 junio, 2025, 09:00 Mexico City Hora Local at Mexico City
+ —
+<a href="/es-mx/niv/schedule/62763532/addresses/consulate"><span class="fas fa-map-marker-alt"></span>
+Cómo llegar
+</a></p>
+<p class="asc-appt">
+<strong>Cita CAS<span>:</span></strong>
+11 junio, 2025, 12:40 MEXICO CITY Hora Local at Mexico City ASC
+ —
+<a href="/es-mx/niv/schedule/62763532/addresses/asc"><span class="fas fa-map-marker-alt"></span>
+Cómo llegar
+</a></p>
+<p class="delivery">
+<strong>
+Ubicación de entrega de documentos
+</strong>
+BOCA DEL RIO
+ –
+Ruiz Cortines 3510 0, Veracruz, VERACRUZ Fracc Costa de oro 94299, MX
+ —
+<a href="/es-mx/niv/schedule/62763532/addresses/delivery"><span class="far fa-map"></span>
+Ver mapa
+</a></p>
+</div>
+<table class="medium-12 columns">
+<thead>
+<tr>
+<th>Nombre del Solicitante</th>
+<th>Pasaporte</th>
+<th class="show-for-medium">DS-160</th>
+<th class="show-for-medium">Tipo de Visa</th>
+<th class="show-for-medium">Estado</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>DULCE GUADALUPE HERNANDEZ MUNOZ</td>
+<td>N08408632</td>
+<td class="show-for-medium">AA00DUNI4L</td>
+<td class="show-for-medium">B1/B2 Negocios y turismo (visitante temporal)</td>
+<td class="show-for-medium"><div><a target="_blank" href="https://ceac.state.gov/CEACStatTracker/Status.aspx">Verificar el estado de DS-160</a></div></td>
+<td>
+<ul class="dropdown menu align-right" data-click-open="true" data-disable-hover="true" data-dropdown-menu="107hfr-dropdown-menu" role="menubar">
+<li role="menuitem" class="is-dropdown-submenu-parent opens-left" aria-haspopup="true" aria-label="
+
+">
+<a>
+<span class="fas fa-cog fa-lg has-tip tip-top" title="Applicant Actions"></span>
+</a>
+<ul class="menu has-icons submenu is-dropdown-submenu first-sub vertical" data-submenu="" role="menubar">
+<li role="menuitem" class="is-submenu-item is-dropdown-submenu-item">
+<a href="/es-mx/niv/schedule/62763532/applicants/74230850"><span class="fas fa-info-circle fa-fw">&nbsp;</span>
+Detalles 
+</a></li>
+<li role="menuitem" class="is-submenu-item is-dropdown-submenu-item">
+<a href="/es-mx/niv/schedule/62763532/applicants/74230850/edit"><span class="fas fa-pencil fa-fw">&nbsp;</span>
+Editar
+</a></li>
+</ul>
+</li>
+</ul>
+</td>
+</tr>
+</tbody>
+</table>
+<div class="row">
+<div class="medium-12 columns text-right">
+Número de identificación de cuenta IVR: 
+<strong>64168773</strong>
+</div>
+</div>
+</div>
+
+<div class="application attend_appointment card success">
+<div class="row">
+<div class="medium-6 columns">
+<h4 class="status">
+<small>Estado actual</small>
+<br>
+Cita Asistir
+
+<br>
+</h4>
+</div>
+<div class="medium-6 columns text-right">
+<ul class="dropdown menu align-right actions" data-dropdown-menu="g0iifp-dropdown-menu" role="menubar">
+<li role="menuitem"><a class="button primary small" href="/es-mx/niv/schedule/62388862/continue_actions">Continuar</a></li>
+</ul>
+</div>
+</div>
+<div class="card">
+<p class="consular-appt">
+<strong>Cita Consular<span>:</span></strong>
+ 7 abril, 2025, 10:30 Mérida Hora Local at Merida
+ —
+<a href="/es-mx/niv/schedule/62388862/addresses/consulate"><span class="fas fa-map-marker-alt"></span>
+Cómo llegar
+</a></p>
+<p class="asc-appt">
+<strong>Cita CAS<span>:</span></strong>
+ 5 abril, 2025, 10:15 Merida Hora Local at Merida ASC
+ —
+<a href="/es-mx/niv/schedule/62388862/addresses/asc"><span class="fas fa-map-marker-alt"></span>
+Cómo llegar
+</a></p>
+<p class="delivery">
+<strong>
+Ubicación de entrega de documentos
+</strong>
+BOCA DEL RIO
+ –
+Ruiz Cortines 3510 0, Veracruz, VERACRUZ Fracc Costa de oro 94299, MX
+ —
+<a href="/es-mx/niv/schedule/62388862/addresses/delivery"><span class="far fa-map"></span>
+Ver mapa
+</a></p>
+</div>
+<table class="medium-12 columns">
+<thead>
+<tr>
+<th>Nombre del Solicitante</th>
+<th>Pasaporte</th>
+<th class="show-for-medium">DS-160</th>
+<th class="show-for-medium">Tipo de Visa</th>
+<th class="show-for-medium">Estado</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>FERNANDO PALACIOS REYES</td>
+<td>G36282398</td>
+<td class="show-for-medium">AA00DTD3PB</td>
+<td class="show-for-medium">B1/B2 Negocios y turismo (visitante temporal)</td>
+<td class="show-for-medium"><div><a target="_blank" href="https://ceac.state.gov/CEACStatTracker/Status.aspx">Verificar el estado de DS-160</a></div></td>
+<td>
+<ul class="dropdown menu align-right" data-click-open="true" data-disable-hover="true" data-dropdown-menu="zthisb-dropdown-menu" role="menubar">
+<li role="menuitem" class="is-dropdown-submenu-parent opens-left" aria-haspopup="true" aria-label="
+
+">
+<a>
+<span class="fas fa-cog fa-lg has-tip tip-top" title="Applicant Actions"></span>
+</a>
+<ul class="menu has-icons submenu is-dropdown-submenu first-sub vertical" data-submenu="" role="menubar">
+<li role="menuitem" class="is-submenu-item is-dropdown-submenu-item">
+<a href="/es-mx/niv/schedule/62388862/applicants/73856312"><span class="fas fa-info-circle fa-fw">&nbsp;</span>
+Detalles 
+</a></li>
+<li role="menuitem" class="is-submenu-item is-dropdown-submenu-item">
+<a href="/es-mx/niv/schedule/62388862/applicants/73856312/edit"><span class="fas fa-pencil fa-fw">&nbsp;</span>
+Editar
+</a></li>
+</ul>
+</li>
+</ul>
+</td>
+</tr>
+</tbody>
+</table>
+<div class="row">
+<div class="medium-12 columns text-right">
+Número de identificación de cuenta IVR: 
+<strong>21034407</strong>
+</div>
+</div>
+</div>
+
+<div class="application attend_appointment card success">
+<div class="row">
+<div class="medium-6 columns">
+<h4 class="status">
+<small>Estado actual</small>
+<br>
+Cita Asistir
+
+<br>
+</h4>
+</div>
+<div class="medium-6 columns text-right">
+<ul class="dropdown menu align-right actions" data-dropdown-menu="31gxqj-dropdown-menu" role="menubar">
+<li role="menuitem"><a class="button primary small" href="/es-mx/niv/schedule/62444106/continue_actions">Continuar</a></li>
+</ul>
+</div>
+</div>
+<div class="card">
+<p class="consular-appt">
+<strong>Cita Consular<span>:</span></strong>
+23 abril, 2025, 08:00 Santa Catarina Hora Local at Monterrey
+ —
+<a href="/es-mx/niv/schedule/62444106/addresses/consulate"><span class="fas fa-map-marker-alt"></span>
+Cómo llegar
+</a></p>
+<p class="asc-appt">
+<strong>Cita CAS<span>:</span></strong>
+22 abril, 2025, 08:40 Monterrey Hora Local at Monterrey ASC
+ —
+<a href="/es-mx/niv/schedule/62444106/addresses/asc"><span class="fas fa-map-marker-alt"></span>
+Cómo llegar
+</a></p>
+<p class="delivery">
+<strong>
+Ubicación de entrega de documentos
+</strong>
+BOCA DEL RIO
+ –
+Ruiz Cortines 3510 0, Veracruz, VERACRUZ Fracc Costa de oro 94299, MX
+ —
+<a href="/es-mx/niv/schedule/62444106/addresses/delivery"><span class="far fa-map"></span>
+Ver mapa
+</a></p>
+</div>
+<table class="medium-12 columns">
+<thead>
+<tr>
+<th>Nombre del Solicitante</th>
+<th>Pasaporte</th>
+<th class="show-for-medium">DS-160</th>
+<th class="show-for-medium">Tipo de Visa</th>
+<th class="show-for-medium">Estado</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>MICHELLE RICHAUD DOZAL</td>
+<td>N07215673</td>
+<td class="show-for-medium">AA00DT68BL</td>
+<td class="show-for-medium">B1/B2 Negocios y turismo (visitante temporal)</td>
+<td class="show-for-medium"><div><a target="_blank" href="https://ceac.state.gov/CEACStatTracker/Status.aspx">Verificar el estado de DS-160</a></div></td>
+<td>
+<ul class="dropdown menu align-right" data-click-open="true" data-disable-hover="true" data-dropdown-menu="7uohko-dropdown-menu" role="menubar">
+<li role="menuitem" class="is-dropdown-submenu-parent opens-left" aria-haspopup="true" aria-label="
+
+">
+<a>
+<span class="fas fa-cog fa-lg has-tip tip-top" title="Applicant Actions"></span>
+</a>
+<ul class="menu has-icons submenu is-dropdown-submenu first-sub vertical" data-submenu="" role="menubar">
+<li role="menuitem" class="is-submenu-item is-dropdown-submenu-item">
+<a href="/es-mx/niv/schedule/62444106/applicants/73814399"><span class="fas fa-info-circle fa-fw">&nbsp;</span>
+Detalles 
+</a></li>
+<li role="menuitem" class="is-submenu-item is-dropdown-submenu-item">
+<a href="/es-mx/niv/schedule/62444106/applicants/73814399/edit"><span class="fas fa-pencil fa-fw">&nbsp;</span>
+Editar
+</a></li>
+</ul>
+</li>
+</ul>
+</td>
+</tr>
+</tbody>
+</table>
+<div class="row">
+<div class="medium-12 columns text-right">
+Número de identificación de cuenta IVR: 
+<strong>31626160</strong>
+</div>
+</div>
+</div>
+
+</div>
+
+
+EL IDENTIFICADOR UNICO DE CADA UNO DE LOS PERFILES  SON LOS IVR ESTE QUE ESTA EN ESTE ELEMENTO:
+<div class="medium-12 columns text-right">
+Número de identificación de cuenta IVR: 
+<strong>90541547</strong>
+</div>
+
+para que haga el agendamiento de cada uno de los perfiles tiene que darle al boton de continuar
+<li role="menuitem"><a class="button primary small" href="/es-mx/niv/schedule/62388862/continue_actions">Continuar</a></li>
+que este va variando segun el perfil 
+
+
+despues de darle click boton de continuar va aparecer el flujo de acordeon y todo normal ayudame a  integrar de que vaya revisando el agendamiento de citas para cada uno de los perfiles
